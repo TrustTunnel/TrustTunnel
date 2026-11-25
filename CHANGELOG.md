@@ -18,6 +18,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- [Security] A configured `rules_file` that cannot be read, or a rule with an
+  unknown field, a non-string field, a bad CIDR, a bad `client_random_prefix`,
+  a bad `client_random_auth_key`, or a missing or unknown action, now fails
+  startup instead of allowing every connection. Omitting `rules_file` still
+  allows every connection. A comment-only rules file does not start until it
+  contains a `[[rule]]` table. The setup wizard writes `action = "allow"` when
+  no rules are configured, and it rejects a prefix whose mask has a different
+  length.
+
 ## [1.3.1] - 2026-11-19
 
 ### Changed

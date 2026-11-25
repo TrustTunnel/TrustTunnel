@@ -190,7 +190,8 @@ pub struct Settings {
     /// The metrics gathering request handler settings
     pub(crate) metrics: Option<MetricsSettings>,
     /// Path to the rules file for connection filtering.
-    /// If not specified or file doesn't exist, all connections are allowed by default.
+    /// If `rules_file` is omitted, every connection is allowed.
+    /// If it is set, startup fails when the file cannot be read or a rule is invalid.
     #[serde(default)]
     #[serde(skip_serializing)]
     #[serde(rename(deserialize = "rules_file"))]
@@ -1663,81 +1664,103 @@ fn deserialize_rules<'de, D>(deserializer: D) -> Result<Option<rules::RulesEngin
 where
     D: serde::de::Deserializer<'de>,
 {
-    let path = match deserialize_file_path(deserializer) {
-        Ok(path) => path,
-        Err(_) => {
-            // No rules file specified, default to allow all
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
-
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => {
-            // Log warning but don't fail - default to allow all
-            eprintln!(
-                "Warning: Could not read rules file '{}': {}. Defaulting to allow all connections.",
-                path, e
-            );
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
-
-    let rules_doc: Document = match content.parse() {
-        Ok(doc) => doc,
-        Err(e) => {
-            eprintln!("Warning: Could not parse rules file '{}': {}. Defaulting to allow all connections.", path, e);
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
-
-    let rules_config = match rules_doc.get("rule").and_then(Item::as_array_of_tables) {
-        Some(rules_array) => {
-            let rules: Vec<rules::Rule> = rules_array
-                .iter()
-                .filter_map(|rule_table| {
-                    let cidr = rule_table
-                        .get("cidr")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
-
-                    let client_random_prefix = rule_table
-                        .get("client_random_prefix")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
-
-                    let client_random_auth_key = rule_table
-                        .get("client_random_auth_key")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
-
-                    let action = rule_table
-                        .get("action")
-                        .and_then(Item::as_str)
-                        .and_then(|s| match s {
-                            "allow" => Some(rules::RuleAction::Allow),
-                            "deny" => Some(rules::RuleAction::Deny),
-                            _ => None,
-                        })?;
-
-                    Some(rules::Rule {
-                        cidr,
-                        client_random_prefix,
-                        client_random_auth_key,
-                        action,
-                    })
-                })
-                .collect();
-
-            rules::RulesConfig { rule: rules }
-        }
-        None => {
-            // No rules array found, create empty config
-            rules::RulesConfig { rule: vec![] }
-        }
-    };
+    // A missing `rules_file` key never reaches this function: `#[serde(default)]`
+    // leaves `rules_engine` as `None`, and the endpoint allows every connection.
+    let path = deserialize_file_path(deserializer)?;
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        serde::de::Error::custom(format!(
+            "Couldn't read rules file: path={} error={}",
+            path, e
+        ))
+    })?;
+    let rules_config = parse_rules(&content).map_err(|e| {
+        serde::de::Error::custom(format!("Invalid rules file: path={} error={}", path, e))
+    })?;
 
     Ok(Some(rules::RulesEngine::from_config(rules_config)))
+}
+
+fn parse_rules(content: &str) -> Result<rules::RulesConfig, String> {
+    let document: Document = content
+        .parse()
+        .map_err(|e| format!("Couldn't parse TOML: {}", e))?;
+    let rule_tables = document
+        .get("rule")
+        .and_then(Item::as_array_of_tables)
+        .ok_or_else(|| "Expected an array of tables named 'rule'".to_string())?;
+
+    let rule = rule_tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| parse_rule(index, table))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(rules::RulesConfig { rule })
+}
+
+fn parse_rule(index: usize, table: &toml_edit::Table) -> Result<rules::Rule, String> {
+    for (name, _) in table.iter() {
+        if !matches!(
+            name,
+            "cidr" | "client_random_prefix" | "client_random_auth_key" | "action"
+        ) {
+            return Err(format!("Rule #{}: unknown field '{}'", index + 1, name));
+        }
+    }
+
+    let cidr = string_field(table, index, "cidr")?;
+    if let Some(value) = &cidr {
+        value
+            .parse::<ipnet::IpNet>()
+            .map_err(|e| format!("Rule #{}: invalid CIDR '{}': {}", index + 1, value, e))?;
+    }
+
+    let client_random_prefix = string_field(table, index, "client_random_prefix")?;
+    if let Some(value) = &client_random_prefix {
+        rules::validate_client_random_prefix(value)
+            .map_err(|e| format!("Rule #{}: {}", index + 1, e))?;
+    }
+
+    let client_random_auth_key = string_field(table, index, "client_random_auth_key")?;
+    if let Some(value) = &client_random_auth_key {
+        if !rules::is_valid_hex(value) {
+            return Err(format!(
+                "Rule #{}: client_random_auth_key must be even-length hex",
+                index + 1
+            ));
+        }
+    }
+
+    let action = match string_field(table, index, "action")?.as_deref() {
+        Some("allow") => rules::RuleAction::Allow,
+        Some("deny") => rules::RuleAction::Deny,
+        Some(value) => {
+            return Err(format!("Rule #{}: unknown action '{}'", index + 1, value));
+        }
+        None => return Err(format!("Rule #{}: missing action", index + 1)),
+    };
+
+    Ok(rules::Rule {
+        cidr,
+        client_random_prefix,
+        client_random_auth_key,
+        action,
+    })
+}
+
+fn string_field(
+    table: &toml_edit::Table,
+    index: usize,
+    name: &str,
+) -> Result<Option<String>, String> {
+    table
+        .get(name)
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("Rule #{}: '{}' must be a string", index + 1, name))
+        })
+        .transpose()
 }
 
 fn demangle_toml_string(x: String) -> String {
@@ -1747,6 +1770,206 @@ fn demangle_toml_string(x: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings_error(toml: &str) -> String {
+        match toml::from_str::<Settings>(toml) {
+            Ok(_) => panic!("settings were accepted:\n{toml}"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn rules_file_parses_valid_rules() {
+        let config = parse_rules(
+            r#"
+[[rule]]
+cidr = "192.0.2.0/24"
+client_random_prefix = "a0b0/f0f0"
+action = "allow"
+
+[[rule]]
+client_random_auth_key = "aabbccdd"
+action = "deny"
+
+[[rule]]
+cidr = "2001:db8::/32"
+action = "deny"
+
+[[rule]]
+action = "deny"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.rule.len(), 4);
+        assert_eq!(config.rule[0].action, rules::RuleAction::Allow);
+        assert_eq!(
+            config.rule[0].client_random_prefix.as_deref(),
+            Some("a0b0/f0f0")
+        );
+        assert_eq!(
+            config.rule[1].client_random_auth_key.as_deref(),
+            Some("aabbccdd")
+        );
+        assert_eq!(config.rule[1].action, rules::RuleAction::Deny);
+        assert_eq!(config.rule[2].cidr.as_deref(), Some("2001:db8::/32"));
+    }
+
+    #[test]
+    fn rules_file_rejects_fail_open_input() {
+        let invalid = [
+            ("", "Expected an array of tables"),
+            ("# comments only\n", "Expected an array of tables"),
+            ("rule = []", "Expected an array of tables"),
+            ("rule = \"nope\"", "Expected an array of tables"),
+            ("[[rule]]\naction = 'denny'", "unknown action"),
+            (
+                "[[rule]]\naction = 'allow'\n\n[[rule]]\naction = 'denny'",
+                "Rule #2: unknown action",
+            ),
+            ("[[rule]]\naction = 'Allow'", "unknown action"),
+            (
+                "[[rule]]\ncdir = '192.0.2.0/24'\naction = 'deny'",
+                "unknown field",
+            ),
+            (
+                "[[rule]]\ncidr = 123\naction = 'deny'",
+                "'cidr' must be a string",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = 1\naction = 'deny'",
+                "'client_random_prefix' must be a string",
+            ),
+            (
+                "[[rule]]\ncidr = 'invalid'\naction = 'deny'",
+                "invalid CIDR",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = ''\naction = 'deny'",
+                "cannot be empty",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = 'zz'\naction = 'deny'",
+                "invalid client_random_prefix",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = 'abc'\naction = 'deny'",
+                "invalid client_random_prefix",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = 'aa/bb/cc'\naction = 'deny'",
+                "at most one '/'",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = 'aa/'\naction = 'deny'",
+                "mask cannot be empty",
+            ),
+            (
+                "[[rule]]\nclient_random_prefix = 'aa/ffff'\naction = 'deny'",
+                "equal lengths",
+            ),
+            (
+                "[[rule]]\nclient_random_auth_key = 'abc'\naction = 'deny'",
+                "even-length hex",
+            ),
+            (
+                "[[rule]]\nclient_random_auth_key = 'zz'\naction = 'deny'",
+                "even-length hex",
+            ),
+            (
+                "[[rule]]\nclient_random_auth_key = ''\naction = 'deny'",
+                "even-length hex",
+            ),
+            (
+                "[[rule]]\nclient_random_auth_key = 1\naction = 'deny'",
+                "'client_random_auth_key' must be a string",
+            ),
+            ("[[rule]]\ncidr = '192.0.2.0/24'", "missing action"),
+            ("[[rule]]\naction = 1", "'action' must be a string"),
+        ];
+
+        for (content, expected) in invalid {
+            let error = parse_rules(content).unwrap_err();
+            assert!(
+                error.contains(expected),
+                "expected error containing '{expected}', got '{error}'"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_rules_file_allows_every_connection() {
+        let settings: Settings = toml::from_str("[listen_protocols]\n").unwrap();
+        assert!(settings.rules_engine.is_none());
+    }
+
+    #[test]
+    fn configured_rules_file_loads_a_valid_rule() {
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        let path = rules.path().display().to_string();
+        std::fs::write(
+            rules.path(),
+            "[[rule]]\ncidr = \"192.0.2.0/24\"\naction = \"deny\"\n",
+        )
+        .unwrap();
+        let settings: Settings =
+            toml::from_str(&format!("rules_file = \"{path}\"\n[listen_protocols]\n")).unwrap();
+
+        let engine = settings.rules_engine.expect("rules file was set");
+        let matched: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let unmatched: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        assert_eq!(
+            engine.evaluate(&matched, None, None),
+            rules::RuleEvaluation::Deny
+        );
+        assert_eq!(
+            engine.evaluate(&unmatched, None, None),
+            rules::RuleEvaluation::Allow
+        );
+
+        std::fs::write(
+            rules.path(),
+            "[[rule]]\nclient_random_auth_key = \"aabb\"\naction = \"allow\"\n",
+        )
+        .unwrap();
+        let with_auth_key: Settings =
+            toml::from_str(&format!("rules_file = \"{path}\"\n[listen_protocols]\n")).unwrap();
+        assert!(with_auth_key.rules_engine.is_some());
+    }
+
+    #[test]
+    fn configured_rules_file_rejects_a_missing_or_invalid_file() {
+        let missing = std::env::temp_dir().join(format!(
+            "tt-missing-rules-{}-absent.toml",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+        let missing_error = settings_error(&format!(
+            "rules_file = \"{}\"\n[listen_protocols]\n",
+            missing.display()
+        ));
+        assert!(
+            missing_error.contains("path="),
+            "missing file was accepted: {missing_error}"
+        );
+
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(rules.path(), "[[rule]]\naction = \"denny\"\n").unwrap();
+        let invalid_error = settings_error(&format!(
+            "rules_file = \"{}\"\n[listen_protocols]\n",
+            rules.path().display()
+        ));
+        assert!(
+            invalid_error.contains("unknown action"),
+            "invalid rule was accepted: {invalid_error}"
+        );
+
+        let wrong_type = settings_error("rules_file = 1\n[listen_protocols]\n");
+        assert!(
+            wrong_type.contains("invalid type"),
+            "non-string rules_file was accepted: {wrong_type}"
+        );
+    }
 
     #[test]
     fn default_auth_failure_status_code_is_407() {

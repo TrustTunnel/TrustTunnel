@@ -69,6 +69,40 @@ pub fn is_valid_hex(s: &str) -> bool {
     !s.is_empty() && s.len().is_multiple_of(2) && hex::decode(s).is_ok()
 }
 
+/// Check a `client_random_prefix` value of the form `hex` or `hex/hex`.
+///
+/// The prefix and the mask, when present, must be non-empty hex of equal
+/// decoded length. More than one `/` is rejected.
+pub fn validate_client_random_prefix(value: &str) -> Result<(), String> {
+    let (prefix, mask) = match value.split_once('/') {
+        Some((prefix, rest)) => {
+            if rest.contains('/') {
+                return Err("client_random_prefix must contain at most one '/'".to_string());
+            }
+            (prefix, Some(rest))
+        }
+        None => (value, None),
+    };
+
+    let prefix = hex::decode(prefix).map_err(|e| format!("invalid client_random_prefix: {}", e))?;
+    if prefix.is_empty() {
+        return Err("client_random_prefix cannot be empty".to_string());
+    }
+
+    if let Some(mask) = mask {
+        let mask =
+            hex::decode(mask).map_err(|e| format!("invalid client_random_prefix mask: {}", e))?;
+        if mask.is_empty() {
+            return Err("client_random_prefix mask cannot be empty".to_string());
+        }
+        if mask.len() != prefix.len() {
+            return Err("client_random_prefix and mask must have equal lengths".to_string());
+        }
+    }
+
+    Ok(())
+}
+
 /// Validate a 32-byte `client_random` against `sni` using an auth-key-derived key.
 ///
 /// The second 16 bytes of `client_random` must equal

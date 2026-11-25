@@ -222,9 +222,15 @@ fn generate_rules_toml_content(rules_config: &trusttunnel::rules::RulesConfig) -
     );
     content.push_str("#    → e.g., 0xa5b5, 0xa9bf match, but 0xb0b0, 0xa0c0 don't match\n\n");
 
-    // Serialize the actual rules (usually empty)
-    if !rules_config.rule.is_empty() {
-        content.push_str(&toml::ser::to_string(rules_config).unwrap());
+    // A configured file with no [[rule]] table fails startup. One allow rule
+    // matches every connection, which is the no-policy file.
+    let body = if rules_config.rule.is_empty() {
+        "[[rule]]\naction = \"allow\"\n".to_string()
+    } else {
+        toml::ser::to_string(rules_config).expect("rules config serializes")
+    };
+    content.push_str(&body);
+    if !body.ends_with('\n') {
         content.push('\n');
     }
 

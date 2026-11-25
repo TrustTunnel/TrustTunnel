@@ -40,7 +40,8 @@ credentials_file = "{}"
 # [[rule]]
 # action = "deny"
 #
-# If no rules in this file, all connections are allowed by default.
+# A rules file with no [[rule]] table fails startup.
+# Omit rules_file to allow every connection.
 # ```
 rules_file = "{}"
 

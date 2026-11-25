@@ -89,37 +89,12 @@ fn add_ip_rule(rules: &mut Vec<Rule>) {
 
 fn add_client_random_rule(rules: &mut Vec<Rule>) {
     let client_random_value = ask_for_input::<String>(
-        "Enter client random prefix (hex, format: prefix[/mask], e.g., aabbcc/ffff0000)",
+        "Enter client random prefix (hex, format: prefix[/mask], e.g., aabbcc/ffff00)",
         None,
     );
 
-    // Validate format
-    if let Some(slash_pos) = client_random_value.find('/') {
-        // Format: prefix/mask
-        let (prefix_part, mask_part) = client_random_value.split_at(slash_pos);
-        let mask_part = &mask_part[1..]; // Skip the '/'
-
-        if mask_part.is_empty() {
-            warn!("Invalid format: mask is empty after '/'. Skipping rule.");
-            return;
-        }
-
-        // Validate both prefix and mask are valid hex
-        if hex::decode(prefix_part).is_err() {
-            warn!("Invalid hex format in prefix part. Skipping rule.");
-            return;
-        }
-
-        if hex::decode(mask_part).is_err() {
-            warn!("Invalid hex format in mask part. Skipping rule.");
-            return;
-        }
-    } else {
-        // Format: just prefix
-        if hex::decode(&client_random_value).is_err() {
-            warn!("Invalid hex format. Skipping rule.");
-            return;
-        }
+    if !accept_client_random_prefix(&client_random_value) {
+        return;
     }
 
     let action = ask_for_rule_action();
@@ -151,33 +126,8 @@ fn add_combined_rule(rules: &mut Vec<Rule>) {
         None,
     );
 
-    // Validate format
-    if let Some(slash_pos) = client_random_value.find('/') {
-        // Format: prefix/mask
-        let (prefix_part, mask_part) = client_random_value.split_at(slash_pos);
-        let mask_part = &mask_part[1..]; // Skip the '/'
-
-        if mask_part.is_empty() {
-            warn!("Invalid format: mask is empty after '/'. Skipping rule.");
-            return;
-        }
-
-        // Validate both prefix and mask are valid hex
-        if hex::decode(prefix_part).is_err() {
-            warn!("Invalid hex format in prefix part. Skipping rule.");
-            return;
-        }
-
-        if hex::decode(mask_part).is_err() {
-            warn!("Invalid hex format in mask part. Skipping rule.");
-            return;
-        }
-    } else {
-        // Format: just prefix
-        if hex::decode(&client_random_value).is_err() {
-            warn!("Invalid hex format. Skipping rule.");
-            return;
-        }
+    if !accept_client_random_prefix(&client_random_value) {
+        return;
     }
 
     let action = ask_for_rule_action();
@@ -253,6 +203,16 @@ fn add_combined_auth_key_rule(rules: &mut Vec<Rule>) {
     });
 
     info!("Rule added successfully.");
+}
+
+fn accept_client_random_prefix(value: &str) -> bool {
+    match trusttunnel::rules::validate_client_random_prefix(value) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!("{err}. Skipping rule.");
+            false
+        }
+    }
 }
 
 fn validate_auth_key(auth_key: &str) -> bool {

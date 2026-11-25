@@ -77,6 +77,12 @@ fn setup_wizard_noninteractive_generates_configs() {
         assert!(temp.join(path).exists(), "missing {path}");
     }
 
+    let rules = std::fs::read_to_string(temp.join("rules.toml")).expect("read rules.toml");
+    assert!(
+        rules.contains("[[rule]]") && rules.contains("action = \"allow\""),
+        "wizard rules file would fail startup:\n{rules}"
+    );
+
     std::fs::remove_dir_all(&temp).ok();
 }
 
