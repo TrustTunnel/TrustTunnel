@@ -32,6 +32,12 @@ Run `make init` to prepare the development environment.
 
 For running linters and tests, you additionally need:
 
+- Python 3.11 or higher, required by the deep-link compatibility tests in
+  `deeplink/tests/python_compat.rs`, which run the reference scripts from
+  `scripts/` with the `python3` found on `PATH`
+    - macOS: `brew install python`
+    - Linux (Debian/Ubuntu): `apt install python3`
+    - On Python 3.9 or 3.10, install the `tomli` fallback: `pip install tomli`
 - Node.js version 22.12 or higher
     - macOS: `brew install node`
     - Linux (Debian/Ubuntu): `apt install nodejs`

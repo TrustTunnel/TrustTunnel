@@ -1,4 +1,5 @@
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use trusttunnel_deeplink::{decode, encode, DeepLinkConfig, Protocol, TlsProfile};
 
 /// Get the workspace root directory
@@ -10,10 +11,33 @@ fn workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+fn python_command() -> Command {
+    static CHECK: OnceLock<()> = OnceLock::new();
+    CHECK.get_or_init(|| {
+        let has_toml_parser = ["import tomllib", "import tomli"].iter().any(|import| {
+            Command::new("python3")
+                .args(["-c", import])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if !has_toml_parser {
+            panic!(
+                "unsatisfied Python dependencies: the deep-link compatibility tests run `python3` \
+                 and require either Python 3.11+ (`tomllib`) or the `tomli` package; \
+                 see DEVELOPMENT.md#prerequisites"
+            );
+        }
+    });
+    Command::new("python3")
+}
+
 /// Run the Python config_to_deeplink.py script
 fn python_encode(toml_config: &str) -> String {
     use rand::RngExt;
 
+    let mut python = python_command();
     let mut rng = rand::rng();
     let workspace = workspace_root();
     let temp_file = workspace.join(format!("test_config_{}.toml", rng.random::<u32>()));
@@ -22,7 +46,7 @@ fn python_encode(toml_config: &str) -> String {
 
     let script_path = workspace.join("scripts/config_to_deeplink.py");
 
-    let output = Command::new("python3")
+    let output = python
         .arg(&script_path)
         .arg(&temp_file)
         .current_dir(&workspace)
@@ -49,7 +73,7 @@ fn python_decode(uri: &str) -> String {
     let workspace = workspace_root();
     let script_path = workspace.join("scripts/deeplink_to_config.py");
 
-    let output = Command::new("python3")
+    let output = python_command()
         .arg(&script_path)
         .arg(uri)
         .current_dir(&workspace)
