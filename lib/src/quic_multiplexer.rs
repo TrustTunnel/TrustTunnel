@@ -1,3 +1,4 @@
+use crate::h3_stream_write_policy::{self, BodyWriteErrorAction, WriteFinGate};
 use crate::http_codec::{RequestHeaders, ResponseHeaders};
 use crate::settings::Settings;
 use crate::tls_demultiplexer::TlsDemux;
@@ -54,6 +55,12 @@ pub(crate) struct QuicSocket {
     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
     h3_conn: Arc<std::sync::Mutex<h3::Connection>>,
     waiting_writable_streams: std::sync::Mutex<HashSet<u64>>,
+    /// Write-FIN queued until the stream has capacity.
+    pending_write_fin: std::sync::Mutex<HashSet<u64>>,
+    /// Local write-FIN already accepted, or the write side was retired.
+    write_fin_done: std::sync::Mutex<HashSet<u64>>,
+    /// Peer sent `STOP_SENDING`. Do not send a FIN or `RESET_STREAM`.
+    peer_stopped: std::sync::Mutex<HashSet<u64>>,
     id: log_utils::IdChain<u64>,
     tls_connection_meta: tls_demultiplexer::ConnectionMeta,
     /// TLS client_random extracted from QUIC handshake
@@ -558,6 +565,9 @@ impl QuicMultiplexer {
             quic_conn,
             h3_conn,
             waiting_writable_streams: Default::default(),
+            pending_write_fin: Default::default(),
+            write_fin_done: Default::default(),
+            peer_stopped: Default::default(),
             id: self.id.extended(log_utils::IdItem::new(
                 SOCKET_ID_FMT,
                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
@@ -755,6 +765,11 @@ impl QuicMultiplexer {
     }
 }
 
+/// Drop the guard before the caller takes another set lock.
+fn set_contains(set: &std::sync::Mutex<HashSet<u64>>, stream_id: u64) -> bool {
+    set.lock().unwrap().contains(&stream_id)
+}
+
 impl QuicSocket {
     pub fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()
@@ -790,15 +805,24 @@ impl QuicSocket {
         )
         .collect();
 
-        self.h3_conn
-            .lock()
-            .unwrap()
-            .send_response(
-                &mut self.quic_conn.lock().unwrap(),
-                stream_id,
-                response.as_slice(),
-                fin,
-            )
+        // H3 then QUIC, same order as `write` and `try_h3_write_fin`.
+        let mut h3_conn = self.h3_conn.lock().unwrap();
+        let mut quic_conn = self.quic_conn.lock().unwrap();
+
+        let fin_done = set_contains(&self.write_fin_done, stream_id);
+        let peer_stopped = set_contains(&self.peer_stopped, stream_id);
+        if fin_done || peer_stopped {
+            if fin {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {stream_id} write side closed"),
+            ));
+        }
+
+        h3_conn
+            .send_response(&mut quic_conn, stream_id, response.as_slice(), fin)
             .map_err(|e| {
                 let kind = if matches!(e, h3::Error::StreamBlocked) {
                     ErrorKind::WouldBlock
@@ -807,6 +831,11 @@ impl QuicSocket {
                 };
                 io::Error::new(kind, e.to_string())
             })?;
+        if fin {
+            self.mark_write_fin_done(stream_id);
+        }
+        drop(quic_conn);
+        drop(h3_conn);
 
         self.flush_pending_data()
     }
@@ -845,21 +874,106 @@ impl QuicSocket {
     }
 
     pub fn write(&self, stream_id: u64, mut data: Bytes) -> io::Result<Bytes> {
-        match self.h3_conn.lock().unwrap().send_body(
-            &mut self.quic_conn.lock().unwrap(),
-            stream_id,
-            data.as_ref(),
-            false,
-        ) {
-            Ok(n) => data.advance(n),
-            Err(h3::Error::Done | h3::Error::StreamBlocked) => (),
-            Err(e) => return Err(io::Error::other(e.to_string())),
+        let mut h3_conn = self.h3_conn.lock().unwrap();
+        let mut quic_conn = self.quic_conn.lock().unwrap();
+
+        let fin_pending = set_contains(&self.pending_write_fin, stream_id);
+        let fin_done = set_contains(&self.write_fin_done, stream_id);
+        let peer_stopped = set_contains(&self.peer_stopped, stream_id);
+        if h3_stream_write_policy::refuse_closed_is_hard_error(fin_pending, fin_done, peer_stopped)
+        {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {stream_id} write side closed"),
+            ));
         }
 
+        // One DATA frame that fits the current capacity, so `send_body` does not
+        // split the frame header from the payload.
+        let send_len = match quic_conn.stream_capacity(stream_id) {
+            Ok(cap) => {
+                let max_payload = net_utils::max_h3_data_payload_for_capacity(cap);
+                if max_payload == 0 {
+                    let _ = quic_conn
+                        .stream_writable(stream_id, net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY);
+                    drop(quic_conn);
+                    drop(h3_conn);
+                    return self.flush_pending_data().map(|_| data);
+                }
+                data.len().min(max_payload)
+            }
+            Err(e) => {
+                drop(quic_conn);
+                drop(h3_conn);
+                return Err(io::Error::other(e.to_string()));
+            }
+        };
+
+        let action = match h3_conn.send_body(&mut quic_conn, stream_id, &data[..send_len], false) {
+            Ok(n) => {
+                data.advance(n);
+                None
+            }
+            Err(h3::Error::Done | h3::Error::StreamBlocked) => Some(
+                h3_stream_write_policy::classify_body_write_error(true, false, false, false, false),
+            ),
+            Err(h3::Error::TransportError(quiche::Error::StreamStopped(_))) => Some(
+                h3_stream_write_policy::classify_body_write_error(false, true, false, false, false),
+            ),
+            Err(h3::Error::TransportError(quiche::Error::FinalSize)) => Some(
+                h3_stream_write_policy::classify_body_write_error(false, false, true, false, false),
+            ),
+            Err(h3::Error::TransportError(quiche::Error::InvalidStreamState(_))) => Some(
+                h3_stream_write_policy::classify_body_write_error(false, false, false, true, false),
+            ),
+            Err(h3::Error::FrameUnexpected) => Some(
+                h3_stream_write_policy::classify_body_write_error(false, false, false, false, true),
+            ),
+            Err(e) => {
+                drop(quic_conn);
+                drop(h3_conn);
+                return Err(io::Error::other(e.to_string()));
+            }
+        };
+
+        match action {
+            None | Some(BodyWriteErrorAction::RetryLater) => {}
+            Some(BodyWriteErrorAction::RetireNoFurtherFin {
+                peer_stop_sending: true,
+            }) => self.mark_peer_stopped_locked(stream_id),
+            Some(BodyWriteErrorAction::RetireNoFurtherFin {
+                peer_stop_sending: false,
+            }) => self.mark_write_fin_done(stream_id),
+            Some(BodyWriteErrorAction::Fatal) => {
+                drop(quic_conn);
+                drop(h3_conn);
+                return Err(io::Error::other(format!(
+                    "H3 stream {stream_id} write failed"
+                )));
+            }
+        }
+        let retired = matches!(
+            action,
+            Some(BodyWriteErrorAction::RetireNoFurtherFin { .. })
+        );
+        drop(quic_conn);
+        drop(h3_conn);
+        if retired {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {stream_id} write side closed"),
+            ));
+        }
         self.flush_pending_data().map(|_| data)
     }
 
     pub fn stream_capacity(&self, stream_id: u64) -> io::Result<usize> {
+        if self.is_local_write_closed(stream_id) {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {stream_id} write side closed"),
+            ));
+        }
         self.quic_conn
             .lock()
             .unwrap()
@@ -871,6 +985,13 @@ impl QuicSocket {
         self.quic_conn.lock().unwrap().stream_finished(stream_id)
     }
 
+    /// Local write side is finished, a FIN is queued, or the peer stopped the stream.
+    pub fn is_local_write_closed(&self, stream_id: u64) -> bool {
+        set_contains(&self.write_fin_done, stream_id)
+            || set_contains(&self.peer_stopped, stream_id)
+            || set_contains(&self.pending_write_fin, stream_id)
+    }
+
     pub fn notify_stream_waiting_writable(&self, stream_id: u64) {
         self.waiting_writable_streams
             .lock()
@@ -878,16 +999,91 @@ impl QuicSocket {
             .insert(stream_id);
     }
 
+    /// Drop the writable-wait entry for a stream the codec has retired.
+    ///
+    /// A deferred FIN stays queued: the listen loop is what sends it, and the
+    /// request side is often already closed when the response FIN hits flow
+    /// control. `write_fin_done` and `peer_stopped` stay until the connection
+    /// closes. Stream IDs are not reused, and clearing those two sets while a
+    /// body write was still running produced `FINAL_SIZE_ERROR`.
+    pub fn forget_stream(&self, stream_id: u64) {
+        self.waiting_writable_streams
+            .lock()
+            .unwrap()
+            .remove(&stream_id);
+    }
+
+    fn mark_write_fin_done(&self, stream_id: u64) {
+        self.pending_write_fin.lock().unwrap().remove(&stream_id);
+        self.write_fin_done.lock().unwrap().insert(stream_id);
+    }
+
+    /// Call while holding the H3 and QUIC locks. Does not send `RESET_STREAM`.
+    fn mark_peer_stopped_locked(&self, stream_id: u64) {
+        self.peer_stopped.lock().unwrap().insert(stream_id);
+        self.mark_write_fin_done(stream_id);
+    }
+
+    fn try_h3_write_fin(&self, stream_id: u64) {
+        let mut h3_conn = self.h3_conn.lock().unwrap();
+        let mut quic_conn = self.quic_conn.lock().unwrap();
+
+        let fin_done = set_contains(&self.write_fin_done, stream_id);
+        let peer_stopped = set_contains(&self.peer_stopped, stream_id);
+        if h3_stream_write_policy::gate_write_fin(fin_done, peer_stopped) == WriteFinGate::Skip {
+            self.pending_write_fin.lock().unwrap().remove(&stream_id);
+            return;
+        }
+
+        match h3_conn.send_body(&mut quic_conn, stream_id, &[], true) {
+            Ok(_) => self.mark_write_fin_done(stream_id),
+            Err(h3::Error::FrameUnexpected) => self.mark_write_fin_done(stream_id),
+            Err(
+                h3::Error::Done
+                | h3::Error::StreamBlocked
+                | h3::Error::TransportError(quiche::Error::Done),
+            ) => {
+                self.pending_write_fin.lock().unwrap().insert(stream_id);
+                let need = net_utils::http3_data_frame_overhead(0);
+                let _ = quic_conn.stream_writable(stream_id, need.max(1));
+            }
+            Err(h3::Error::TransportError(quiche::Error::StreamStopped(_))) => {
+                self.mark_peer_stopped_locked(stream_id);
+            }
+            Err(h3::Error::TransportError(quiche::Error::FinalSize))
+            | Err(h3::Error::TransportError(quiche::Error::InvalidStreamState(_))) => {
+                self.mark_write_fin_done(stream_id);
+            }
+            Err(e) => {
+                self.mark_write_fin_done(stream_id);
+                log_id!(
+                    warn,
+                    self.id,
+                    "H3 write FIN failed stream={}: {} (no raw QUIC FIN)",
+                    stream_id,
+                    e
+                );
+            }
+        }
+    }
+
+    fn flush_pending_write_fins(&self) {
+        let pending: Vec<u64> = {
+            let set = self.pending_write_fin.lock().unwrap();
+            if set.is_empty() {
+                return;
+            }
+            set.iter().copied().collect()
+        };
+        for stream_id in pending {
+            self.try_h3_write_fin(stream_id);
+        }
+        let _ = self.flush_pending_data();
+    }
+
     pub fn shutdown_stream(&self, stream_id: u64, direction: quiche::Shutdown) {
         match direction {
-            quiche::Shutdown::Write => {
-                // `stream_shutdown(Write)` is dropping still unsent data
-                let _ = self
-                    .quic_conn
-                    .lock()
-                    .unwrap()
-                    .stream_send(stream_id, &[], true);
-            }
+            quiche::Shutdown::Write => self.try_h3_write_fin(stream_id),
             quiche::Shutdown::Read => {
                 let _ = self
                     .quic_conn
@@ -900,12 +1096,12 @@ impl QuicSocket {
     }
 
     pub fn graceful_shutdown(&self) -> io::Result<()> {
-        {
-            let mut quic_conn = self.quic_conn.lock().unwrap();
-            let mut h3_conn = self.h3_conn.lock().unwrap();
-            for stream_id in quic_conn.writable() {
-                let _ = h3_conn.send_body(&mut quic_conn, stream_id, &[], true);
-            }
+        let ids: Vec<u64> = {
+            let quic_conn = self.quic_conn.lock().unwrap();
+            quic_conn.writable().collect()
+        };
+        for stream_id in ids {
+            self.try_h3_write_fin(stream_id);
         }
         let _ = self.flush_pending_data();
 
@@ -914,21 +1110,36 @@ impl QuicSocket {
             .unwrap()
             .close(true, 0, b"bye")
             .map_err(|e| io::Error::other(e.to_string()))?;
+
+        self.pending_write_fin.lock().unwrap().clear();
+        self.write_fin_done.lock().unwrap().clear();
+        self.peer_stopped.lock().unwrap().clear();
+        self.waiting_writable_streams.lock().unwrap().clear();
+
         self.flush_pending_data()
     }
 
     pub async fn listen(&self) -> io::Result<QuicSocketEvent> {
         loop {
+            self.flush_pending_write_fins();
+
             let event = loop {
                 match self.process_pending_h3_events()? {
                     None => {
+                        self.flush_pending_write_fins();
+
                         let writable_streams: Vec<_> = {
                             let mut quic_conn = self.quic_conn.lock().unwrap();
                             let mut waiting_streams = self.waiting_writable_streams.lock().unwrap();
+                            let pending_fin = self.pending_write_fin.lock().unwrap();
                             // Avoid emitting Writable events for streams with negligible capacity.
+                            // A stream that is only waiting for its FIN is retried above.
                             let writable_streams: Vec<_> = waiting_streams
                                 .iter()
                                 .filter(|id| {
+                                    if pending_fin.contains(id) {
+                                        return false;
+                                    }
                                     quic_conn.stream_capacity(**id).map_or(true, |x| {
                                         x >= net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY
                                     })

@@ -111,6 +111,25 @@ pub(crate) const fn http3_data_frame_overhead(payload_size: usize) -> usize {
     HTTP3_DATA_FRAME_TYPE_WIRE_LENGTH + varint_len(payload_size)
 }
 
+/// Largest DATA payload whose frame header plus payload fits in `cap` bytes.
+pub(crate) fn max_h3_data_payload_for_capacity(cap: usize) -> usize {
+    if cap < MIN_USABLE_QUIC_STREAM_CAPACITY {
+        return 0;
+    }
+    // `payload + overhead(payload) <= cap`. The length varint can grow as
+    // `payload` shrinks, so walk the overflow down instead of subtracting once.
+    let mut payload = cap.saturating_sub(HTTP3_DATA_FRAME_TYPE_WIRE_LENGTH + 1);
+    while payload > 0 {
+        let need = http3_data_frame_overhead(payload) + payload;
+        if need <= cap {
+            return payload;
+        }
+        let overflow = need - cap;
+        payload = payload.saturating_sub(overflow.max(1));
+    }
+    0
+}
+
 pub(crate) fn get_fixed_size_ip(bytes: &mut Bytes) -> IpAddr {
     let ip = bytes.split_to(IPV6_WIRE_LENGTH);
     if ip[..IPV4_PADDING_WIRE_LENGTH].iter().all(|x| *x == 0) {
@@ -696,7 +715,8 @@ pub(crate) fn scrub_sni(mut sni: String) -> String {
 #[cfg(test)]
 mod tests {
     use crate::net_utils::{
-        is_global_ip, libc_to_socket_addr, scrub_request, scrub_sni, socket_addr_to_libc,
+        http3_data_frame_overhead, is_global_ip, libc_to_socket_addr,
+        max_h3_data_payload_for_capacity, scrub_request, scrub_sni, socket_addr_to_libc,
         varint_len, SCRUBBED_PLACEHOLDER,
     };
     use http::uri;
@@ -711,6 +731,23 @@ mod tests {
         assert_eq!(varint_len(16_384), 4);
         assert_eq!(varint_len(1_073_741_823), 4);
         assert_eq!(varint_len(1_073_741_824), 8);
+    }
+
+    #[test]
+    fn max_payload_fits_capacity() {
+        for cap in [0usize, 1, 2, 3, 10, 63, 64, 100, 1500, 65535] {
+            let payload = max_h3_data_payload_for_capacity(cap);
+            if payload == 0 {
+                assert!(cap < http3_data_frame_overhead(1) + 1);
+                continue;
+            }
+            assert!(http3_data_frame_overhead(payload) + payload <= cap);
+            let bigger = payload + 1;
+            assert!(
+                http3_data_frame_overhead(bigger) + bigger > cap
+                    || varint_len(bigger) < varint_len(payload)
+            );
+        }
     }
 
     #[test]

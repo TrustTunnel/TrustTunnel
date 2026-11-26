@@ -21,6 +21,7 @@ mod datagram_pipe;
 mod direct_forwarder;
 mod downstream;
 mod forwarder;
+mod h3_stream_write_policy;
 mod http1_codec;
 mod http2_codec;
 mod http3_codec;

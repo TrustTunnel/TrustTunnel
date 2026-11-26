@@ -68,6 +68,8 @@ struct StreamSink {
     /// `StreamBlocked`. Consumed on the first `wait_writable()` cycle.
     /// The second boolean parameter represents EOF.
     pending_response: Option<(ResponseHeaders, bool)>,
+    /// `eof()` and `Drop` share one write-FIN. The second call is a no-op.
+    write_fin_sent: bool,
 }
 
 impl Http3Codec {
@@ -124,6 +126,7 @@ impl Http3Codec {
 
         if stream.read_shutdown && stream.write_shutdown {
             self.streams.remove(&stream_id);
+            self.socket.forget_stream(stream_id);
         }
 
         Ok(())
@@ -192,6 +195,7 @@ impl Http3Codec {
                 data_frame_overhead: net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY,
                 id,
                 pending_response: None,
+                write_fin_sent: false,
             },
         }))
     }
@@ -404,10 +408,13 @@ impl Drop for StreamSource {
 impl StreamSink {
     fn try_send_pending_response(&mut self) -> io::Result<()> {
         if let Some((ref response, eof)) = self.pending_response {
-            match self.socket.send_response(self.stream_id, response, false) {
+            // A headers-only response carries FIN on `send_response`. The later
+            // write shutdown is a no-op because the socket already recorded it.
+            match self.socket.send_response(self.stream_id, response, eof) {
                 Ok(()) => {
                     self.pending_response = None;
                     if eof {
+                        self.write_fin_sent = true;
                         self.codec_tx
                             .send(StreamMessage::Shutdown(self.stream_id, None))
                             .map_err(|e| {
@@ -441,7 +448,7 @@ impl StreamSink {
                         Some(_) => continue,
                     }
                 }
-                Err(e) => return Err(io::Error::other(e.to_string())),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -497,6 +504,12 @@ impl pipe::Sink for StreamSink {
             );
             return Ok(data);
         }
+        if self.write_fin_sent || self.socket.is_local_write_closed(self.stream_id) {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {} write side closed", self.stream_id),
+            ));
+        }
 
         let orig_len = data.len();
         let data = self.socket.write(self.stream_id, data)?;
@@ -516,9 +529,31 @@ impl pipe::Sink for StreamSink {
     }
 
     fn eof(&mut self) -> io::Result<()> {
-        self.socket
-            .shutdown_stream(self.stream_id, quiche::Shutdown::Write);
-        Ok(())
+        if self.write_fin_sent {
+            return Ok(());
+        }
+        match self.codec_tx.send(StreamMessage::Shutdown(
+            self.stream_id,
+            Some(quiche::Shutdown::Write),
+        )) {
+            Ok(()) => {
+                self.write_fin_sent = true;
+                Ok(())
+            }
+            Err(e) => {
+                log_id!(
+                    warn,
+                    self.id,
+                    "eof codec channel closed ({}); direct write-FIN stream={}",
+                    e,
+                    self.stream_id
+                );
+                self.socket
+                    .shutdown_stream(self.stream_id, quiche::Shutdown::Write);
+                self.write_fin_sent = true;
+                Ok(())
+            }
+        }
     }
 
     async fn wait_writable(&mut self) -> io::Result<()> {
@@ -541,10 +576,16 @@ impl pipe::Sink for StreamSink {
 
 impl http_codec::DroppingSink for StreamSink {
     fn write(&mut self, data: Bytes) -> io::Result<datagram_pipe::SendStatus> {
+        if self.write_fin_sent || self.socket.is_local_write_closed(self.stream_id) {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {} write side closed", self.stream_id),
+            ));
+        }
         match self.socket.stream_capacity(self.stream_id) {
             Ok(n) if n >= net_utils::http3_data_frame_overhead(data.len()) + data.len() => (),
             Ok(_) => return Ok(datagram_pipe::SendStatus::Dropped),
-            Err(e) => return Err(io::Error::other(e.to_string())),
+            Err(e) => return Err(e),
         }
 
         let unsent = self.socket.write(self.stream_id, data)?;
@@ -558,12 +599,26 @@ impl http_codec::DroppingSink for StreamSink {
 
 impl Drop for StreamSink {
     fn drop(&mut self) {
+        if self.write_fin_sent {
+            return;
+        }
         match self.codec_tx.send(StreamMessage::Shutdown(
             self.stream_id,
             Some(quiche::Shutdown::Write),
         )) {
-            Ok(_) => (),
-            Err(e) => log_id!(debug, self.id, "Failed to notify of write shutdown: {}", e),
+            Ok(()) => self.write_fin_sent = true,
+            Err(e) => {
+                log_id!(
+                    debug,
+                    self.id,
+                    "Drop write-FIN channel closed ({}); direct shutdown stream={}",
+                    e,
+                    self.stream_id
+                );
+                self.socket
+                    .shutdown_stream(self.stream_id, quiche::Shutdown::Write);
+                self.write_fin_sent = true;
+            }
         }
     }
 }
