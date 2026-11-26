@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet, LinkedList};
 use std::io;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
@@ -27,11 +26,15 @@ struct TcpConnector {
     context: Arc<core::Context>,
 }
 
+const READ_BUDGET: usize = 32;
+
 struct DatagramSource {
     shared: Arc<DatagramTransceiverShared>,
     new_socket_rx: mpsc::Receiver<()>,
     pending_read: Option<SocketAddr>,
     pending_closures: LinkedList<(forwarder::UdpDatagramMeta, io::Error)>,
+    poll_cursor: usize,
+    reads_since_yield: usize,
 }
 
 struct DatagramSink {
@@ -194,6 +197,8 @@ impl Forwarder for Socks5Forwarder {
                 new_socket_rx: rx,
                 pending_read: None,
                 pending_closures: Default::default(),
+                poll_cursor: 0,
+                reads_since_yield: 0,
             }),
             Box::new(DatagramSink { shared }),
         ))
@@ -400,6 +405,9 @@ impl DatagramSource {
     }
 
     async fn poll_events(&mut self) -> io::Result<Option<SocketError>> {
+        let cursor = self.poll_cursor;
+        self.poll_cursor = self.poll_cursor.wrapping_add(1);
+
         let futures = {
             type Future = Box<dyn futures::Future<Output = Result<SocketAddr, SocketError>> + Send>;
 
@@ -407,7 +415,13 @@ impl DatagramSource {
             let mut futures: Vec<Pin<Future>> = Vec::with_capacity(1 + associations.len());
             // add always pending future to avoid a busy loop in case of connection absence
             futures.push(Box::pin(futures::future::pending()));
-            for (meta, assoc) in associations.deref() {
+            let mut entries: Vec<_> = associations.iter().collect();
+            let entries_len = entries.len();
+            // Rotate the starting association so that a busy one cannot starve the others.
+            if entries_len != 0 {
+                entries.rotate_left(cursor % entries_len);
+            }
+            for (meta, assoc) in entries {
                 futures.push(Box::pin(listen_socket_read(*meta, assoc.socket.clone())));
             }
             futures
@@ -465,10 +479,20 @@ impl datagram_pipe::Source for DatagramSource {
 
     async fn read(&mut self) -> io::Result<forwarder::UdpDatagramReadStatus> {
         loop {
+            // Yield periodically so that the I/O driver can report readiness of other
+            // associations even when this one always has datagrams queued.
+            if self.reads_since_yield >= READ_BUDGET {
+                self.reads_since_yield = 0;
+                tokio::task::yield_now().await;
+            }
+
             if let Some(source) = self.pending_read.take() {
                 match self.read_pending_socket(&source).await {
                     Ok(None) => (),
-                    Ok(Some(x)) => return Ok(x),
+                    Ok(Some(x)) => {
+                        self.reads_since_yield += 1;
+                        return Ok(x);
+                    }
                     Err(e) => {
                         log_id!(
                             debug,
