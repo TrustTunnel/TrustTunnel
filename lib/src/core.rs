@@ -71,6 +71,10 @@ impl FatalIoError {
 
 pub(crate) struct Context {
     pub settings: Arc<Settings>,
+    /// Client list swapped by [`Core::reload_clients`]. Subscription
+    /// authentication and the configured-user metrics roster read this.
+    /// `settings.clients` stays the list from startup.
+    pub(crate) clients: RwLock<Vec<crate::authentication::registry_based::Client>>,
     pub authenticator: Option<Arc<dyn authentication::Authenticator>>,
     pub(crate) subscription:
         Arc<std::sync::RwLock<Option<crate::subscription::SubscriptionConfig>>>,
@@ -120,7 +124,10 @@ impl Core {
 
         let (fatal_error, _fatal_error_rx) = watch::channel(None);
 
-        let connection_limiter = if settings.default_max_http2_conns_per_client.is_some()
+        let connection_limiter = if authenticator
+            .as_ref()
+            .is_some_and(|authenticator| authenticator.uses_client_registry())
+            || settings.default_max_http2_conns_per_client.is_some()
             || settings.default_max_http3_conns_per_client.is_some()
             || settings
                 .clients
@@ -152,6 +159,7 @@ impl Core {
         Ok(Self {
             context: Arc::new(Context {
                 settings: settings.clone(),
+                clients: RwLock::new(settings.clients.clone()),
                 authenticator,
                 subscription: Arc::new(std::sync::RwLock::new(subscription)),
                 tls_demux: Arc::new(RwLock::new(
@@ -270,6 +278,45 @@ impl Core {
 
         let mut store = self.context.subscription.write().unwrap();
         *store = resolved;
+        Ok(())
+    }
+
+    /// Replace the client registry and revoke sessions whose credentials are gone.
+    ///
+    /// An empty list on a public listen address is refused and the previous
+    /// clients stay in place. A loopback listener may replace the list with
+    /// empty. Credentials that are still present keep their guard, connection
+    /// count, and session. `None` limits stay unlimited. Subscription
+    /// authentication and the configured-user metrics list follow this swap.
+    pub fn reload_clients(
+        &self,
+        clients: &[crate::authentication::registry_based::Client],
+    ) -> io::Result<()> {
+        let authenticator = self
+            .context
+            .authenticator
+            .as_ref()
+            .filter(|authenticator| authenticator.uses_client_registry())
+            .ok_or_else(|| io::Error::other("Client authenticator does not support reloading"))?;
+        if clients.is_empty() && !self.context.settings.listen_address.ip().is_loopback() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Cannot reload with empty credentials on a public address",
+            ));
+        }
+        let limiter = self
+            .context
+            .connection_limiter
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Client session registry is not initialized"))?;
+
+        *self.context.clients.write().unwrap() = clients.to_vec();
+        limiter.reload(
+            clients,
+            self.context.settings.default_max_http2_conns_per_client,
+            self.context.settings.default_max_http3_conns_per_client,
+        );
+        authenticator.reload_clients(clients);
         Ok(())
     }
 
@@ -848,6 +895,7 @@ impl Default for Context {
         let (fatal_error, _fatal_error_rx) = watch::channel(None);
         Self {
             settings: settings.clone(),
+            clients: RwLock::new(settings.clients.clone()),
             authenticator: None,
             subscription: Arc::new(std::sync::RwLock::new(None)),
             tls_demux: Arc::new(RwLock::new(

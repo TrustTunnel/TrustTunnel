@@ -4,9 +4,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 /// A client descriptor
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Client {
     /// The client username
     pub username: String,
@@ -26,22 +27,26 @@ pub struct Client {
 /// Is only able to authenticate a client using the Proxy basic authorization.
 pub struct RegistryBasedAuthenticator {
     /// Maps the base64-encoded `username:password` credentials to the username.
-    clients: HashMap<String, String>,
+    clients: RwLock<HashMap<String, String>>,
 }
 
 impl RegistryBasedAuthenticator {
     pub fn new(clients: &[Client]) -> Self {
         Self {
-            clients: clients
-                .iter()
-                .map(|x| {
-                    (
-                        BASE64_ENGINE.encode(format!("{}:{}", x.username, x.password)),
-                        x.username.clone(),
-                    )
-                })
-                .collect(),
+            clients: RwLock::new(Self::encode_clients(clients)),
         }
+    }
+
+    fn encode_clients(clients: &[Client]) -> HashMap<String, String> {
+        clients
+            .iter()
+            .map(|x| {
+                (
+                    BASE64_ENGINE.encode(format!("{}:{}", x.username, x.password)),
+                    x.username.clone(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -55,7 +60,7 @@ impl Authenticator for RegistryBasedAuthenticator {
             authentication::Source::ProxyBasic(str) => str,
             authentication::Source::Sni(str) => str,
         };
-        if self.clients.contains_key(creds.as_ref()) {
+        if self.clients.read().unwrap().contains_key(creds.as_ref()) {
             authentication::Status::Pass
         } else {
             authentication::Status::Reject
@@ -67,7 +72,16 @@ impl Authenticator for RegistryBasedAuthenticator {
             authentication::Source::ProxyBasic(str) => str,
             authentication::Source::Sni(str) => str,
         };
-        self.clients.get(creds.as_ref()).cloned()
+        self.clients.read().unwrap().get(creds.as_ref()).cloned()
+    }
+
+    fn uses_client_registry(&self) -> bool {
+        true
+    }
+
+    fn reload_clients(&self, clients: &[Client]) {
+        let encoded = Self::encode_clients(clients);
+        *self.clients.write().unwrap() = encoded;
     }
 }
 
@@ -119,5 +133,29 @@ mod tests {
         let bad = authentication::Source::ProxyBasic(creds("alice", "wrong").into());
         assert!(auth.authenticate(&ok, &log_id()) == Status::Pass);
         assert!(auth.authenticate(&bad, &log_id()) == Status::Reject);
+    }
+
+    #[test]
+    fn reload_replaces_registry_and_username() {
+        let auth = RegistryBasedAuthenticator::new(&[make_client("alice", "secret")]);
+        auth.reload_clients(&[make_client("bob", "secret")]);
+
+        let old = authentication::Source::ProxyBasic(creds("alice", "secret").into());
+        let new = authentication::Source::ProxyBasic(creds("bob", "secret").into());
+        assert!(auth.authenticate(&old, &log_id()) == Status::Reject);
+        assert_eq!(auth.username(&old), None);
+        assert!(auth.authenticate(&new, &log_id()) == Status::Pass);
+        assert_eq!(auth.username(&new).as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn reload_can_add_first_client_to_empty_registry() {
+        let auth = RegistryBasedAuthenticator::new(&[]);
+        let unknown = authentication::Source::ProxyBasic(creds("bob", "secret").into());
+        assert!(auth.authenticate(&unknown, &log_id()) == Status::Reject);
+
+        auth.reload_clients(&[make_client("bob", "secret")]);
+        assert!(auth.authenticate(&unknown, &log_id()) == Status::Pass);
+        assert_eq!(auth.username(&unknown).as_deref(), Some("bob"));
     }
 }

@@ -1589,54 +1589,48 @@ where
     deserializer.deserialize_str(Visitor)
 }
 
-fn deserialize_clients<'de, D>(deserializer: D) -> Result<Vec<Client>, D::Error>
-where
-    D: serde::de::Deserializer<'de>,
-{
-    let path = deserialize_file_path(deserializer)?;
+enum CredentialsFileError {
+    Parse(String),
+    NotAnArray,
+    Entry(String),
+}
 
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other(&format!("Couldn't read file: path={} error={}", path, e)),
-            &"A readable file",
-        )
-    })?;
+/// Read the `credentials_file` named by `vpn.toml` text and parse that file.
+///
+/// Other keys are ignored, so a reload does not re-validate the rest of the
+/// settings. A missing `credentials_file` key is an empty client list. A
+/// present value that is not a string is an error.
+pub fn clients_from_vpn_toml(contents: &str) -> Result<Vec<Client>, String> {
+    let document: Document = contents
+        .parse()
+        .map_err(|e| format!("Couldn't parse TOML: {e}"))?;
+    let Some(item) = document.get("credentials_file") else {
+        return Ok(Vec::new());
+    };
+    let Some(path) = item.as_str() else {
+        return Err("credentials_file is not a string".to_string());
+    };
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read file: path={path} error={e}"))?;
+    clients_from_credentials_toml(&content)
+        .map_err(|e| format!("Couldn't parse file: path={path} error={e}"))
+}
 
-    let clients: Document = content.parse().map_err(|e| {
-        serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other(&format!(
-                "Couldn't parse file: path={} error={}",
-                path, e
-            )),
-            &"A TOML-formatted file",
-        )
-    })?;
-
-    let res: Vec<Client> = clients
+fn clients_from_credentials_toml(content: &str) -> Result<Vec<Client>, CredentialsFileError> {
+    let clients: Document = content
+        .parse()
+        .map_err(|e: toml_edit::TomlError| CredentialsFileError::Parse(e.to_string()))?;
+    let tables = clients
         .get("client")
         .and_then(Item::as_array_of_tables)
-        .ok_or(serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other("Not an array of clients"),
-            &"An array of clients",
-        ))?
+        .ok_or(CredentialsFileError::NotAnArray)?;
+
+    tables
         .iter()
         .enumerate()
         .map(|(idx, x)| {
-            let username = demangle_toml_string(x["username"].to_string());
-            let password = demangle_toml_string(x["password"].to_string());
-
-            if username.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "Client #{}: username cannot be empty",
-                    idx + 1
-                )));
-            }
-            if password.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "Client #{}: password cannot be empty",
-                    idx + 1
-                )));
-            }
+            let username = required_client_string(x, "username", idx)?;
+            let password = required_client_string(x, "password", idx)?;
 
             let max_http2_conns = x
                 .get("max_http2_conns")
@@ -1654,9 +1648,46 @@ where
                 max_http3_conns,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
 
-    Ok(res)
+impl std::fmt::Display for CredentialsFileError {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        match self {
+            Self::Parse(error) => write!(f, "{error}"),
+            Self::NotAnArray => write!(f, "Not an array of clients"),
+            Self::Entry(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+fn deserialize_clients<'de, D>(deserializer: D) -> Result<Vec<Client>, D::Error>
+where
+    D: serde::de::Deserializer<'de>,
+{
+    let path = deserialize_file_path(deserializer)?;
+
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        serde::de::Error::invalid_value(
+            serde::de::Unexpected::Other(&format!("Couldn't read file: path={} error={}", path, e)),
+            &"A readable file",
+        )
+    })?;
+
+    clients_from_credentials_toml(&content).map_err(|error| match error {
+        CredentialsFileError::Parse(error) => serde::de::Error::invalid_value(
+            serde::de::Unexpected::Other(&format!(
+                "Couldn't parse file: path={} error={}",
+                path, error
+            )),
+            &"A TOML-formatted file",
+        ),
+        CredentialsFileError::NotAnArray => serde::de::Error::invalid_value(
+            serde::de::Unexpected::Other("Not an array of clients"),
+            &"An array of clients",
+        ),
+        CredentialsFileError::Entry(message) => serde::de::Error::custom(message),
+    })
 }
 
 fn deserialize_rules<'de, D>(deserializer: D) -> Result<Option<rules::RulesEngine>, D::Error>
@@ -1740,6 +1771,33 @@ where
     Ok(Some(rules::RulesEngine::from_config(rules_config)))
 }
 
+fn required_client_string(
+    table: &toml_edit::Table,
+    key: &str,
+    idx: usize,
+) -> Result<String, CredentialsFileError> {
+    let Some(item) = table.get(key) else {
+        return Err(CredentialsFileError::Entry(format!(
+            "Client #{}: {key} is missing",
+            idx + 1
+        )));
+    };
+    if item.as_str().is_none() {
+        return Err(CredentialsFileError::Entry(format!(
+            "Client #{}: {key} is not a string",
+            idx + 1
+        )));
+    }
+    let value = demangle_toml_string(item.to_string());
+    if value.is_empty() {
+        return Err(CredentialsFileError::Entry(format!(
+            "Client #{}: {key} cannot be empty",
+            idx + 1
+        )));
+    }
+    Ok(value)
+}
+
 fn demangle_toml_string(x: String) -> String {
     x.replace('"', "").trim().to_string()
 }
@@ -1747,6 +1805,76 @@ fn demangle_toml_string(x: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clients_from_vpn_toml_reads_only_the_credentials_file() {
+        let dir = std::env::temp_dir().join(format!("trusttunnel-clients-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let credentials = dir.join("credentials.toml");
+        std::fs::write(
+            &credentials,
+            "[[client]]\nusername = \"alice\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        let path = credentials.to_str().unwrap();
+        let clients = clients_from_vpn_toml(&format!(
+            "credentials_file = \"{path}\"\nlisten_address = \"not-a-socket\"\n"
+        ))
+        .unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].username, "alice");
+        assert_eq!(clients[0].password, "secret");
+
+        assert!(clients_from_vpn_toml("\n# no credentials key\n")
+            .unwrap()
+            .is_empty());
+        match clients_from_vpn_toml("credentials_file = 1\n") {
+            Ok(_) => panic!("non-string credentials_file was accepted"),
+            Err(not_a_string) => assert!(
+                not_a_string.contains("credentials_file"),
+                "unexpected error: {not_a_string}"
+            ),
+        }
+        std::fs::write(&credentials, "# comment only\n").unwrap();
+        assert!(clients_from_vpn_toml(&format!("credentials_file = \"{path}\"\n")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clients_from_vpn_toml_missing_or_non_string_field_is_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "trusttunnel-clients-missing-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let credentials = dir.join("credentials.toml");
+        let path = credentials.to_str().unwrap();
+        let vpn = format!("credentials_file = \"{path}\"\n");
+
+        std::fs::write(&credentials, "[[client]]\npassword = \"secret\"\n").unwrap();
+        match clients_from_vpn_toml(&vpn) {
+            Ok(_) => panic!("missing username was accepted"),
+            Err(error) => assert!(error.contains("username"), "unexpected error: {error}"),
+        }
+
+        std::fs::write(&credentials, "[[client]]\nusername = \"alice\"\n").unwrap();
+        match clients_from_vpn_toml(&vpn) {
+            Ok(_) => panic!("missing password was accepted"),
+            Err(error) => assert!(error.contains("password"), "unexpected error: {error}"),
+        }
+
+        std::fs::write(
+            &credentials,
+            "[[client]]\nusername = 1\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        match clients_from_vpn_toml(&vpn) {
+            Ok(_) => panic!("non-string username was accepted"),
+            Err(error) => assert!(error.contains("username"), "unexpected error: {error}"),
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn default_auth_failure_status_code_is_407() {

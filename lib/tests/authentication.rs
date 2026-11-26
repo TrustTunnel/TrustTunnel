@@ -5,15 +5,20 @@ use http::Request;
 use log::info;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use trusttunnel::authentication;
+use trusttunnel::authentication::registry_based::RegistryBasedAuthenticator;
+use trusttunnel::authentication::Authenticator;
+use trusttunnel::core::Core;
 use trusttunnel::settings::{
     ForwardProtocolSettings, Http1Settings, ListenProtocolSettings, Settings,
     Socks5ForwarderSettings, TlsHostInfo, TlsHostsSettings,
 };
+use trusttunnel::shutdown::Shutdown;
 
 #[allow(dead_code)]
 mod common;
@@ -386,6 +391,173 @@ async fn run_endpoint_with_conn_limit(listen_address: &SocketAddr, max_http2_con
         .unwrap();
 
     common::run_endpoint_with_settings(settings, hosts_settings).await;
+}
+
+fn test_client(username: &str, password: &str) -> authentication::registry_based::Client {
+    authentication::registry_based::Client {
+        username: username.into(),
+        password: password.into(),
+        max_http2_conns: None,
+        max_http3_conns: None,
+    }
+}
+
+fn registry_settings(
+    listen_address: &SocketAddr,
+    clients: Vec<authentication::registry_based::Client>,
+) -> Settings {
+    Settings::builder()
+        .listen_address(listen_address)
+        .unwrap()
+        .listen_protocols(ListenProtocolSettings {
+            http1: Some(Http1Settings::builder().build()),
+            ..Default::default()
+        })
+        .allow_private_network_connections(true)
+        .clients(clients)
+        .build()
+        .unwrap()
+}
+
+async fn start_registry_endpoint(
+    listen_address: SocketAddr,
+) -> (
+    Arc<Core>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    common::File,
+) {
+    let clients = vec![test_client("a", "b")];
+    let authenticator: Arc<dyn Authenticator> = Arc::new(RegistryBasedAuthenticator::new(&clients));
+    let settings = registry_settings(&listen_address, clients);
+    let cert_key_file = common::make_cert_key_file();
+    let cert_key_path = cert_key_file.path.to_str().unwrap().to_string();
+    let hosts_settings = TlsHostsSettings::builder()
+        .main_hosts(vec![TlsHostInfo {
+            hostname: common::MAIN_DOMAIN_NAME.to_string(),
+            cert_chain_path: cert_key_path.clone(),
+            private_key_path: cert_key_path,
+            allowed_sni: vec![],
+        }])
+        .build()
+        .unwrap();
+    let core = Arc::new(
+        Core::new(
+            settings,
+            Some(authenticator),
+            hosts_settings,
+            Shutdown::new(),
+        )
+        .unwrap(),
+    );
+    let endpoint_task = tokio::spawn({
+        let core = core.clone();
+        async move { core.listen().await }
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    (core, endpoint_task, cert_key_file)
+}
+
+async fn open_connect(
+    endpoint_address: &SocketAddr,
+    dest: &str,
+) -> impl AsyncRead + AsyncWrite + Unpin {
+    let mut stream =
+        common::establish_tls_connection(common::MAIN_DOMAIN_NAME, endpoint_address, None).await;
+    let request = format!(
+        "CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+        BASE64_ENGINE.encode("a:b"),
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while !response.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        response.push(byte[0]);
+    }
+    assert!(
+        std::str::from_utf8(&response).unwrap().contains(" 200 "),
+        "CONNECT failed: {}",
+        String::from_utf8_lossy(&response)
+    );
+    stream
+}
+
+#[tokio::test]
+async fn removing_client_closes_active_tunnel_without_stopping_endpoint() {
+    common::set_up_logger();
+    let endpoint_address = common::make_endpoint_address();
+    let destination = TcpListener::bind((Ipv4Addr::LOCALHOST, 0u16))
+        .await
+        .unwrap();
+    let destination_address = destination.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = destination.accept().await {
+            let _ = socket.read(&mut [0u8; 8]).await;
+            std::future::pending::<()>().await;
+        }
+    });
+    let (core, endpoint_task, _cert) = start_registry_endpoint(endpoint_address).await;
+    let mut stream = open_connect(&endpoint_address, &destination_address.to_string()).await;
+
+    core.reload_clients(&[]).unwrap();
+
+    let mut byte = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
+        .await
+        .expect("revoked tunnel was not closed");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    let rejected =
+        try_connect_raw(&endpoint_address, "a:b", &destination_address.to_string()).await;
+    assert!(
+        rejected.is_none() || rejected == Some(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+    );
+
+    core.reload_clients(&[test_client("a", "b")]).unwrap();
+    assert_eq!(
+        try_connect_raw(&endpoint_address, "a:b", &destination_address.to_string()).await,
+        Some(http::StatusCode::OK),
+    );
+    assert!(!endpoint_task.is_finished());
+    endpoint_task.abort();
+}
+
+#[tokio::test]
+async fn empty_public_reload_keeps_previous_clients_and_tunnel() {
+    common::set_up_logger();
+    let port = common::make_endpoint_address().port();
+    let listen_address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let connect_address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let destination = TcpListener::bind((Ipv4Addr::LOCALHOST, 0u16))
+        .await
+        .unwrap();
+    let destination_address = destination.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = destination.accept().await {
+            let _ = socket.read(&mut [0u8; 8]).await;
+            std::future::pending::<()>().await;
+        }
+    });
+    let (core, endpoint_task, _cert) = start_registry_endpoint(listen_address).await;
+    let mut stream = open_connect(&connect_address, &destination_address.to_string()).await;
+
+    let error = core.reload_clients(&[]).unwrap_err();
+    assert!(
+        error.to_string().contains("public address"),
+        "unexpected error: {error}"
+    );
+
+    let mut byte = [0u8; 1];
+    let still_open = tokio::time::timeout(Duration::from_millis(400), stream.read(&mut byte)).await;
+    assert!(
+        still_open.is_err(),
+        "empty public reload closed the tunnel: {still_open:?}"
+    );
+    assert_eq!(
+        try_connect_raw(&connect_address, "a:b", &destination_address.to_string()).await,
+        Some(http::StatusCode::OK),
+    );
+    assert!(!endpoint_task.is_finished());
+    endpoint_task.abort();
 }
 
 fn make_socks_server_harness() -> (SocketAddr, impl Future<Output = Vec<u8>>) {

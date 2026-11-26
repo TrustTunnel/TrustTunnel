@@ -40,7 +40,9 @@ A standalone application that allows any user to easily set up their own VPN ser
 
 ## Dynamic Reloading of TLS Host Settings
 
-The endpoint supports dynamic reloading of TLS host settings.
+The endpoint supports dynamic reloading of client credentials, TLS host
+settings, and the `[subscription]` section.
 When the SIGHUP signal is sent to the endpoint process,
-it will update and reload the TLS host settings on-the-fly without requiring a restart
-of the binary.
+it reloads them without requiring a restart of the binary.
+A removed client loses its live tunnels. An empty credentials list on a
+public address keeps the previous clients.

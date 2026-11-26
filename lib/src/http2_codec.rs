@@ -187,6 +187,25 @@ impl<IO: AsyncRead + AsyncWrite + Send + Unpin> HttpCodec for Http2Codec<IO> {
         }
     }
 
+    async fn close_revoked(&mut self) -> io::Result<()> {
+        let session = match &mut self.state {
+            State::Handshake(_) => return Ok(()),
+            State::Established(session) => session,
+        };
+
+        // graceful_shutdown waits for a PING ack and for every stream.
+        // A client that does not read, or a detached ping/speedtest/proxy
+        // stream, would keep this task and its connection slot parked.
+        session.abrupt_shutdown(Reason::NO_ERROR);
+        loop {
+            match session.accept().await {
+                None => break Ok(()),
+                Some(Err(e)) if e.is_io() => break Err(e.into_io().unwrap()),
+                Some(_) => continue,
+            }
+        }
+    }
+
     fn protocol(&self) -> Protocol {
         Protocol::Http2
     }
@@ -388,4 +407,64 @@ fn h2_to_io_error(e: h2::Error) -> io::Error {
 
     e.into_io()
         .unwrap_or_else(|| io::Error::other(format!("HTTP2 error: {:?}", reason)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn close_revoked_finishes_without_a_ping_ack() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_io = TcpStream::connect(address).await.unwrap();
+        let (server_io, _) = listener.accept().await.unwrap();
+        let mut codec = Http2Codec::new(
+            Arc::new(Settings::default()),
+            server_io,
+            log_utils::IdChain::empty(),
+        )
+        .unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let client = tokio::spawn(async move {
+            let (mut send, mut connection) = h2::client::handshake(client_io).await.unwrap();
+            let request = http::Request::builder().uri("/").body(()).unwrap();
+            let (mut response, _body) = send.send_request(request, true).unwrap();
+            tokio::select! {
+                result = &mut connection => {
+                    panic!("client connection ended before revocation: {result:?}");
+                }
+                result = &mut response => {
+                    panic!("response completed before revocation: {result:?}");
+                }
+                _ = stop_rx => {
+                    std::mem::forget(connection);
+                    std::mem::forget(response);
+                }
+            }
+        });
+
+        let stream = codec
+            .listen()
+            .await
+            .unwrap()
+            .expect("client request was not accepted");
+        stop_tx.send(()).unwrap();
+        client.await.unwrap();
+        drop(stream);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            HttpCodec::close_revoked(&mut codec),
+        )
+        .await
+        .expect("HTTP/2 revocation waited for the client")
+        .unwrap();
+    }
 }

@@ -108,6 +108,14 @@ pub(crate) trait Downstream: Send {
     /// Shut down the downstream connection gracefully
     async fn graceful_shutdown(&mut self) -> io::Result<()>;
 
+    /// Close because this client's credentials were revoked.
+    ///
+    /// The default is a graceful close. HTTP/2 overrides it so a client that
+    /// never answers the shutdown PING cannot keep the tunnel open.
+    async fn close_revoked(&mut self) -> io::Result<()> {
+        self.graceful_shutdown().await
+    }
+
     /// Get the downstream protocol
     fn protocol(&self) -> Protocol;
 

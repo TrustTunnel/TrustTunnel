@@ -34,6 +34,10 @@ pub(crate) struct HttpDownstream {
     codec: Box<dyn HttpCodec>,
     tls_domain: String,
     request_demux: HttpDemux,
+    /// Ping, speedtest, reverse-proxy, and subscription tasks. They are not
+    /// children of the per-request revocation select, so a credential reload
+    /// aborts them explicitly.
+    side_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 struct TcpConnection {
@@ -72,7 +76,20 @@ impl HttpDownstream {
             context,
             codec,
             tls_domain,
+            side_tasks: Vec::new(),
         }
+    }
+
+    fn abort_side_tasks(&mut self) {
+        for task in self.side_tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for HttpDownstream {
+    fn drop(&mut self) {
+        self.abort_side_tasks();
     }
 }
 
@@ -133,7 +150,7 @@ impl Downstream for HttpDownstream {
                 }
                 net_utils::Channel::Ping => {
                     log_id!(trace, stream_id, "HTTP downstream: ping request");
-                    tokio::spawn(async move {
+                    self.side_tasks.push(tokio::spawn(async move {
                         http_ping_handler::listen(
                             context.shutdown.clone(),
                             Box::new(http_codec::stream_into_codec(stream, protocol)),
@@ -141,11 +158,11 @@ impl Downstream for HttpDownstream {
                             stream_id,
                         )
                         .await
-                    });
+                    }));
                 }
                 net_utils::Channel::Speedtest => {
                     log_id!(trace, stream_id, "HTTP downstream: speedtest request");
-                    tokio::spawn(async move {
+                    self.side_tasks.push(tokio::spawn(async move {
                         http_speedtest_handler::listen(
                             context.shutdown.clone(),
                             Box::new(http_codec::stream_into_codec(stream, protocol)),
@@ -154,11 +171,11 @@ impl Downstream for HttpDownstream {
                             stream_id,
                         )
                         .await
-                    });
+                    }));
                 }
                 net_utils::Channel::ReverseProxy => {
                     log_id!(trace, stream_id, "HTTP downstream: reverse proxy request");
-                    tokio::spawn({
+                    self.side_tasks.push(tokio::spawn({
                         let sni = self.tls_domain.clone();
                         async move {
                             reverse_proxy::listen(
@@ -169,11 +186,11 @@ impl Downstream for HttpDownstream {
                             )
                             .await
                         }
-                    });
+                    }));
                 }
                 net_utils::Channel::Subscription => {
                     log_id!(trace, stream_id, "HTTP downstream: subscription request");
-                    tokio::spawn({
+                    self.side_tasks.push(tokio::spawn({
                         let sni = self.tls_domain.clone();
                         async move {
                             http_subscription_handler::listen(
@@ -184,7 +201,7 @@ impl Downstream for HttpDownstream {
                             )
                             .await
                         }
-                    });
+                    }));
                 }
             }
         }
@@ -192,6 +209,11 @@ impl Downstream for HttpDownstream {
 
     async fn graceful_shutdown(&mut self) -> io::Result<()> {
         self.codec.graceful_shutdown().await
+    }
+
+    async fn close_revoked(&mut self) -> io::Result<()> {
+        self.abort_side_tasks();
+        self.codec.close_revoked().await
     }
 
     fn protocol(&self) -> Protocol {

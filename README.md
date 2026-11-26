@@ -355,9 +355,12 @@ system CAs (the check is skipped when `--subscription-url` overrides the URL).
 Note that a deep link carrying a subscription URL embeds
 HTTP Basic Auth credentials; treat such links as secrets.
 
-The `[subscription]` section is hot-reloaded on `SIGHUP`; if the reloaded
-section fails to parse or validate, the previous configuration is kept. See
-[CONFIGURATION.md](CONFIGURATION.md#subscription-settings) for the full
+`SIGHUP` reloads client credentials, TLS hosts, and the `[subscription]`
+section. A credentials file that fails to parse, and an empty client list on
+a public address, keep the previous clients. A removed client loses its live
+tunnels. If the reloaded `[subscription]` section fails to parse or validate,
+the previous subscription configuration is kept. See
+[CONFIGURATION.md](CONFIGURATION.md#runtime-configuration) for the full
 reference.
 
 Both formats contain all necessary information to connect to the endpoint. See the

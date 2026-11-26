@@ -165,8 +165,9 @@ fn authenticate(context: &core::Context, headers: &http::HeaderMap) -> Option<(S
     let creds = String::from_utf8(decoded).ok()?;
     let (user, pass) = creds.split_once(':')?;
     context
-        .settings
         .clients
+        .read()
+        .unwrap()
         .iter()
         .find(|c| c.username == user && c.password == pass)
         .map(|c| (c.username.clone(), c.password.clone()))

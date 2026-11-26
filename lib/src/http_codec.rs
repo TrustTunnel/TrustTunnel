@@ -162,6 +162,14 @@ pub(crate) trait HttpCodec: Send {
     /// Shut down the HTTP session gracefully
     async fn graceful_shutdown(&mut self) -> io::Result<()>;
 
+    /// Close because the client's credentials were revoked.
+    ///
+    /// HTTP/2 must not wait for a shutdown PING or for streams that outlive
+    /// the tunnel accept loop. Other protocols use the graceful close.
+    async fn close_revoked(&mut self) -> io::Result<()> {
+        self.graceful_shutdown().await
+    }
+
     /// Get the codec protocol
     fn protocol(&self) -> Protocol;
 }

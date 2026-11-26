@@ -581,19 +581,33 @@ action = "deny"
 
 ## Runtime Configuration
 
-### Hot Reloading TLS Hosts and Subscription Settings
+### Hot Reloading Credentials, TLS Hosts, and Subscription Settings
 
-Send `SIGHUP` to the endpoint process to reload TLS hosts settings and the
-optional `[subscription]` section without restart:
+Send `SIGHUP` to the endpoint process to reload client credentials, TLS hosts
+settings, and the optional `[subscription]` section without restart:
 
 ```bash
 kill -HUP $(pidof trusttunnel_endpoint)
 ```
 
-This reloads the TLS hosts file and the `[subscription]` section of `vpn.toml`
-specified at startup. If the new `[subscription]` section fails to parse or
-validate, the previously loaded subscription configuration is kept and a
-warning is logged.
+The credentials reload reads only `credentials_file` from the `vpn.toml` given
+at startup, then reads that credentials file again. A username that is still
+present, with the same password, keeps its open tunnels and connection count.
+A removed username, or a changed password, closes that client's live tunnels
+and in-flight requests. If the file cannot be read or parsed, the previous
+clients stay in place. An empty client list on a public listen address is
+refused the same way, and the previous clients stay in place. A loopback
+listener may reload to an empty list. A process that started without a client
+registry does not gain one on `SIGHUP`.
+
+`--reload-status-file PATH` is optional. After each `SIGHUP`, the endpoint
+writes `ok` or `error` for the credentials reload by renaming a temporary file
+into `PATH`. The status does not include the TLS or subscription reload.
+
+This also reloads the TLS hosts file and the `[subscription]` section of
+`vpn.toml`. If the new `[subscription]` section fails to parse or validate,
+the previously loaded subscription configuration is kept and a warning is
+logged.
 
 ### Systemd Service
 
@@ -605,7 +619,7 @@ sudo cp /opt/trusttunnel/trusttunnel.service.template /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now trusttunnel
 
-# Reload TLS settings
+# Reload credentials, TLS hosts, and subscription settings
 sudo systemctl reload trusttunnel
 
 # View logs

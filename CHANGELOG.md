@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- [Feature] `SIGHUP` reloads the credentials file without restarting the endpoint. Removed or password-changed clients lose their live tunnels. A client that is still in the file keeps the same session. An empty list on a public address, or a credentials file that fails to parse, keeps the previous clients. Optional `--reload-status-file` records `ok` or `error` for that reload. The subscription download and the per-client metrics roster use the reloaded client list. TLS hosts and the `[subscription]` section still reload on the same signal.
+
 ### Changed
 
 ### Deprecated

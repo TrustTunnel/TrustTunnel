@@ -37,6 +37,7 @@ const SUBSCRIPTION_URL_PARAM_NAME: &str = "subscription_url";
 const SUBSCRIPTION_ONLY_PARAM_NAME: &str = "subscription_only";
 const SENTRY_DSN_PARAM_NAME: &str = "sentry_dsn";
 const THREADS_NUM_PARAM_NAME: &str = "threads_num";
+const RELOAD_STATUS_FILE_PARAM_NAME: &str = "reload_status_file";
 const TRUSTTUNNEL_QR_URL: &str = "https://trusttunnel.org/qr.html";
 
 #[cfg(unix)]
@@ -133,10 +134,14 @@ fn main() {
                 .action(clap::ArgAction::Set)
                 .value_parser(clap::value_parser!(usize))
                 .help("The number of worker threads. If not specified, set to the number of CPUs on the machine."),
+            clap::Arg::new(RELOAD_STATUS_FILE_PARAM_NAME)
+                .long("reload-status-file")
+                .action(clap::ArgAction::Set)
+                .help("Write the result of each SIGHUP client reload to this file."),
             clap::Arg::new(SETTINGS_PARAM_NAME)
                 .action(clap::ArgAction::Set)
                 .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME])
-                .help("Path to a settings file"),
+                .help("Path to a settings file. Sending SIGHUP reloads configured clients."),
             clap::Arg::new(TLS_HOSTS_SETTINGS_PARAM_NAME)
                 .action(clap::ArgAction::Set)
                 .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME])
@@ -280,6 +285,9 @@ fn main() {
     increase_fd_limit();
 
     let settings_path = args.get_one::<String>(SETTINGS_PARAM_NAME).unwrap();
+    let reload_status_file = args
+        .get_one::<String>(RELOAD_STATUS_FILE_PARAM_NAME)
+        .map(PathBuf::from);
     let settings_contents =
         std::fs::read_to_string(settings_path).expect("Couldn't read the settings file");
     let settings: Settings =
@@ -708,12 +716,37 @@ fn main() {
     let reload_tls_hosts_and_subscription_task = {
         let tls_hosts_settings_path = tls_hosts_settings_path.clone();
         let settings_path = settings_path.clone();
+        let reload_status_file = reload_status_file.clone();
         async move {
             let mut sighup_listener = signal::unix::signal(signal::unix::SignalKind::hangup())
                 .expect("Couldn't start SIGHUP listener");
 
             loop {
                 sighup_listener.recv().await;
+                info!("Reloading client credentials");
+                let clients_reloaded = match std::fs::read_to_string(&settings_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|contents| settings::clients_from_vpn_toml(&contents))
+                    .and_then(|clients| core.reload_clients(&clients).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        info!("Client credentials are successfully reloaded");
+                        true
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to reload client credentials: {}; keeping previous",
+                            e
+                        );
+                        false
+                    }
+                };
+                if let Some(path) = reload_status_file.as_deref() {
+                    if let Err(e) = write_reload_status(path, clients_reloaded) {
+                        error!("Failed to write reload status: {}", e);
+                    }
+                }
+
                 info!("Reloading TLS hosts settings");
 
                 let tls_hosts_settings: settings::TlsHostsSettings = toml::from_str(
@@ -784,6 +817,12 @@ fn main() {
     });
 
     std::process::exit(exit_code);
+}
+
+fn write_reload_status(path: &Path, success: bool) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&temporary, if success { "ok\n" } else { "error\n" })?;
+    std::fs::rename(temporary, path)
 }
 
 /// Returns the domain part of an address string if it is a domain (not an IP).
@@ -933,6 +972,17 @@ fn extract_subscription(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_status_is_atomically_replaced() {
+        let path =
+            std::env::temp_dir().join(format!("trusttunnel_reload_status_{}", std::process::id()));
+        write_reload_status(&path, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ok\n");
+        write_reload_status(&path, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "error\n");
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn make_tls_hosts(hostnames: &[&str]) -> settings::TlsHostsSettings {
         use std::sync::atomic::{AtomicU64, Ordering};

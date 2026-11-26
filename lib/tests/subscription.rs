@@ -660,3 +660,54 @@ async fn reload_updates_served_address_and_keeps_old_on_error() {
 
     listen_task.abort();
 }
+
+#[tokio::test]
+async fn reload_clients_updates_subscription_credentials() {
+    common::set_up_logger();
+    let endpoint_address = common::make_endpoint_address();
+    let cert_file = common::make_cert_key_file();
+    let cert_path = cert_file.path.to_str().unwrap();
+    let alice = vec![Client {
+        username: "alice".to_string(),
+        password: "secret".to_string(),
+        max_http2_conns: None,
+        max_http3_conns: None,
+    }];
+    let settings = make_settings(&endpoint_address, "203.0.113.1:443", true, alice);
+    let hosts = make_hosts(cert_path);
+
+    let authenticator: Option<Arc<dyn Authenticator>> = Some(Arc::new(
+        RegistryBasedAuthenticator::new(settings.get_clients()),
+    ));
+    let core = Arc::new(Core::new(settings, authenticator, hosts, Shutdown::new()).unwrap());
+    let core_for_listen = core.clone();
+    let listen_task = tokio::spawn(async move {
+        core_for_listen.listen().await.unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (parts, _) = fetch(&endpoint_address, Some(ALICE_BASIC), &[]).await;
+    assert_eq!(parts.status, http::StatusCode::OK);
+
+    core.reload_clients(&[Client {
+        username: "bob".to_string(),
+        password: "passwd".to_string(),
+        max_http2_conns: None,
+        max_http3_conns: None,
+    }])
+    .unwrap();
+
+    let (parts, body) = fetch(&endpoint_address, Some(ALICE_BASIC), &[]).await;
+    assert_eq!(parts.status, http::StatusCode::UNAUTHORIZED);
+    assert!(!body.windows(6).any(|w| w == b"secret"));
+
+    let (parts, body) = fetch(&endpoint_address, Some(BOB_BASIC), &[]).await;
+    assert_eq!(parts.status, http::StatusCode::OK);
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("\"username\":\"bob\""));
+    assert!(body.contains("\"password\":\"passwd\""));
+    assert!(!body.contains("alice"));
+
+    listen_task.abort();
+    drop(cert_file);
+}

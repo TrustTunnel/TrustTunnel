@@ -41,6 +41,14 @@ pub trait Authenticator: Send + Sync {
     fn username(&self, _source: &Source<'_>) -> Option<String> {
         None
     }
+
+    /// Whether this authenticator checks the endpoint client registry.
+    fn uses_client_registry(&self) -> bool {
+        false
+    }
+
+    /// Replace the clients used by this authenticator.
+    fn reload_clients(&self, _clients: &[registry_based::Client]) {}
 }
 
 impl Source<'_> {

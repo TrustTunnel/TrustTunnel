@@ -503,8 +503,9 @@ async fn handle_clients_collect(
     }
 
     let configured_usernames: Vec<String> = context
-        .settings
         .clients
+        .read()
+        .unwrap()
         .iter()
         .map(|c| c.username.clone())
         .collect();
