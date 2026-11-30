@@ -20,15 +20,10 @@ LISTEN_PORT ?= 443
 init:
 	git config core.hooksPath ./scripts/hooks
 
-.PHONY: endpoint/build-wizard
-## Build the setup wizard
-endpoint/build-wizard:
-	cargo build $(CARGO_BUILD_TYPE) --bin setup_wizard
-
 .PHONY: endpoint/setup
 ## Run the setup wizard to create all the required configuration files
-endpoint/setup: endpoint/build-wizard
-	cargo run $(CARGO_BUILD_TYPE) --bin setup_wizard -- \
+endpoint/setup:
+	cargo run $(CARGO_BUILD_TYPE) --bin trusttunnel_endpoint -- --setup-wizard \
 		--hostname "$(ENDPOINT_HOSTNAME)" \
 		--address "$(LISTEN_ADDRESS):$(LISTEN_PORT)" \
 		--lib-settings "$(CONFIG_FILE)" \
@@ -51,7 +46,7 @@ endpoint/gen_client_config:
 	$(if $(CLIENT_NAME),,$(error CLIENT_NAME is not set. Specify the client name to generate the config for))
 	$(if $(ENDPOINT_ADDRESS),,$(error ENDPOINT_ADDRESS is not set. Set it to `ip:port` that client is going to use to connect to the endpoint))
 	cargo run $(CARGO_BUILD_TYPE) --bin trusttunnel_endpoint -- \
-		-c "$(CLIENT_NAME)" --address "$(ENDPOINT_ADDRESS)" "$(CONFIG_FILE)" "$(HOSTS_CONFIG_FILE)"
+		-c "$(CLIENT_NAME)" --address "$(ENDPOINT_ADDRESS)" $(if $(TLS_PROFILE),--tls-profile "$(TLS_PROFILE)") "$(CONFIG_FILE)" "$(HOSTS_CONFIG_FILE)"
 
 .PHONY: endpoint/clean
 ## Clean cargo artifacts

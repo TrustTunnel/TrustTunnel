@@ -520,6 +520,8 @@ remove_existing() {
   log "'trusttunnel_endpoint' has been removed from '${output_dir}'"
   rm -f "${output_dir}/setup_wizard"
   log "'setup_wizard' has been removed from '${output_dir}'"
+  rm -f "${output_dir}/trusttunnel_endpoint_setup_wizard"
+  log "'trusttunnel_endpoint_setup_wizard' has been removed from '${output_dir}'"
   rm -f "${output_dir}/trusttunnel.service.template"
   log "'trusttunnel.service.template' has been removed from '${output_dir}'"
   rm -f "${output_dir}/LICENSE"
@@ -601,7 +603,7 @@ report_success() {
   echo "Run the Setup Wizard to continue the endpoint setup:"
   echo
   echo "    cd ${output_dir}"
-  echo "    sudo ./setup_wizard"
+  echo "    sudo ./trusttunnel_endpoint --setup-wizard"
   echo
 
   if [ "$os" != 'linux' ]
@@ -631,7 +633,7 @@ output_dir=''
 verbose='1'
 cpu=''
 os=''
-version='1.1.0'
+version='1.3.1'
 uninstall='0'
 remove_command="rm -f"
 is_root='0'
@@ -649,5 +651,9 @@ check_package
 handle_existing
 
 unpack
+
+if [ -f "${output_dir}/setup_wizard" ] || [ -f "${output_dir}/trusttunnel_endpoint_setup_wizard" ]; then
+  error_exit "The archive contains a standalone setup wizard. Use the installer from the matching release."
+fi
 
 report_success
