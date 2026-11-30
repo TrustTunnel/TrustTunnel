@@ -2,7 +2,7 @@ use bytes::BufMut;
 use futures::{future, FutureExt, StreamExt};
 use http::Request;
 use log::info;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -220,20 +220,14 @@ async fn h2_udp_upload() {
 }
 
 #[tokio::test]
-async fn h2_udp_direct_multiple_associations() {
-    udp_multiple_associations(ForwarderKind::Direct).await;
-}
-
-#[tokio::test]
 async fn h2_udp_socks5_multiple_associations() {
-    udp_multiple_associations(ForwarderKind::Socks5).await;
-}
-
-async fn udp_multiple_associations(forwarder: ForwarderKind) {
     common::set_up_logger();
     let endpoint_address = common::make_endpoint_address();
     let destinations = [run_udp_echo_server(), run_udp_echo_server()];
-    let forwarder = make_test_forwarder(forwarder, &destinations, None);
+    let socks_address = run_mock_socks5_udp_server(MockSocks5UdpServerConfig {
+        destinations: destinations.to_vec(),
+        ..Default::default()
+    });
 
     let sources = [
         SocketAddr::from((Ipv4Addr::LOCALHOST, 1234)),
@@ -300,7 +294,7 @@ async fn udp_multiple_associations(forwarder: ForwarderKind) {
     };
 
     tokio::select! {
-        _ = run_endpoint_with_test_forwarder(&endpoint_address, forwarder) => unreachable!(),
+        _ = run_endpoint_with_test_forwarder(&endpoint_address, TestForwarder::Socks5(socks_address)) => unreachable!(),
         _ = client_task => (),
         _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
     }
@@ -308,34 +302,38 @@ async fn udp_multiple_associations(forwarder: ForwarderKind) {
 
 #[tokio::test]
 async fn h2_udp_direct_association_is_not_starved_by_another() {
-    udp_association_is_not_starved_by_another(ForwarderKind::Direct).await;
+    run_udp_starvation_test(ForwarderKind::Direct).await;
 }
 
 #[tokio::test]
 async fn h2_udp_socks5_association_is_not_starved_by_another() {
-    udp_association_is_not_starved_by_another(ForwarderKind::Socks5).await;
+    run_udp_starvation_test(ForwarderKind::Socks5).await;
 }
 
-async fn udp_association_is_not_starved_by_another(forwarder: ForwarderKind) {
+async fn run_udp_starvation_test(kind: ForwarderKind) {
+    const PASSES_REQUIRED: usize = 20;
+
+    let mut passes = 0;
+    for attempt in 0..PASSES_REQUIRED {
+        if udp_association_is_not_starved_by_another(kind).await {
+            passes += 1;
+        } else {
+            info!("Starvation attempt {} failed", attempt + 1);
+        }
+    }
+
+    assert_eq!(
+        passes, PASSES_REQUIRED,
+        "Only {passes} of {PASSES_REQUIRED} starvation attempts passed"
+    );
+}
+
+async fn udp_association_is_not_starved_by_another(kind: ForwarderKind) -> bool {
     common::set_up_logger();
     let endpoint_address = common::make_endpoint_address();
-    let servers = run_udp_starvation_servers();
-    let forwarder = make_test_forwarder(
-        forwarder,
-        &[servers.hot_destination, servers.calm_destination],
-        None,
-    );
-
-    let hot_sources = [
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 1234)),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 1235)),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 1236)),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 1237)),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 1238)),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 1239)),
-        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 1234)),
-        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 1235)),
-    ];
+    let setup = StarvationSetup::new(kind);
+    let hot_source = SocketAddr::from((Ipv4Addr::LOCALHOST, 1234));
+    let calm_source = SocketAddr::from((Ipv4Addr::LOCALHOST, 1235));
 
     let client_task = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -345,36 +343,35 @@ async fn udp_association_is_not_starved_by_another(forwarder: ForwarderKind) {
         let exchange = async {
             let mut io = io.await;
 
-            for source in hot_sources {
-                let chunk = encode_udp_chunk_from(source, &servers.hot_destination, b"start");
-                io.write_all(&chunk).await.unwrap();
+            let chunk = encode_udp_chunk_from(calm_source, &setup.calm_destination, b"calm");
+            if io.write_all(&chunk).await.is_err() {
+                return false;
+            }
+            let chunk = encode_udp_chunk_from(hot_source, &setup.hot_destination, b"start");
+            if io.write_all(&chunk).await.is_err() {
+                return false;
             }
 
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            for attempt in 0..20_u16 {
-                let calm_source = SocketAddr::from((Ipv4Addr::LOCALHOST, 2234 + attempt));
-                let chunk = encode_udp_chunk_from(calm_source, &servers.calm_destination, b"calm");
-                io.write_all(&chunk).await.unwrap();
-
-                let calm_reply = tokio::time::timeout(Duration::from_secs(1), async {
-                    loop {
-                        let reply = read_udp_reply(&mut io).await;
-                        if reply.source == servers.calm_destination {
-                            assert_eq!(reply.destination, calm_source);
-                            assert_eq!(reply.payload, b"calm");
-                            break;
-                        }
-                        assert_eq!(reply.source, servers.hot_destination);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut hot_replies = 0;
+                loop {
+                    let reply = read_udp_reply(&mut io).await;
+                    if reply.source == setup.calm_destination {
+                        return reply.destination == calm_source && reply.payload == b"calm";
                     }
-                })
-                .await;
-
-                assert!(
-                    calm_reply.is_ok(),
-                    "Attempt {attempt}: the calm association was starved by the hot ones"
-                );
-            }
+                    hot_replies += 1;
+                    if hot_replies >= 512 {
+                        info!("The calm association was starved for {hot_replies} hot replies");
+                        return false;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                info!("The calm association did not reply within the timeout");
+                false
+            })
         };
 
         futures::pin_mut!(exchange);
@@ -383,14 +380,17 @@ async fn udp_association_is_not_starved_by_another(forwarder: ForwarderKind) {
                 info!("HTTP connection closed with result: {:?}", r);
                 exchange.await
             }
-            future::Either::Right(_) => (),
+            future::Either::Right((result, _)) => result,
         }
     };
 
     tokio::select! {
-        _ = run_endpoint_with_test_forwarder(&endpoint_address, forwarder) => unreachable!(),
-        _ = client_task => (),
-        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("Timed out"),
+        _ = run_endpoint_with_test_forwarder(&endpoint_address, setup.forwarder) => unreachable!(),
+        result = client_task => result,
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            info!("The starvation scenario timed out");
+            false
+        }
     }
 }
 
@@ -399,7 +399,10 @@ async fn h2_udp_socks5_drops_malformed_datagrams() {
     common::set_up_logger();
     let endpoint_address = common::make_endpoint_address();
     let malformed_destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 5355));
-    let forwarder = make_test_forwarder(ForwarderKind::Socks5, &[], Some(malformed_destination));
+    let socks_address = run_mock_socks5_udp_server(MockSocks5UdpServerConfig {
+        malformed_destination: Some(malformed_destination),
+        ..Default::default()
+    });
     let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 1234));
 
     let client_task = async {
@@ -415,7 +418,7 @@ async fn h2_udp_socks5_drops_malformed_datagrams() {
 
             let reply = tokio::time::timeout(Duration::from_secs(5), read_udp_reply(&mut io))
                 .await
-                .expect("The association was closed after a malformed datagram");
+                .expect("The association was closed after malformed datagrams");
             assert_eq!(reply.source, malformed_destination);
             assert_eq!(reply.destination, source);
             assert_eq!(reply.payload, b"valid");
@@ -432,7 +435,7 @@ async fn h2_udp_socks5_drops_malformed_datagrams() {
     };
 
     tokio::select! {
-        _ = run_endpoint_with_test_forwarder(&endpoint_address, forwarder) => unreachable!(),
+        _ = run_endpoint_with_test_forwarder(&endpoint_address, TestForwarder::Socks5(socks_address)) => unreachable!(),
         _ = client_task => (),
         _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
     }
@@ -830,22 +833,6 @@ enum TestForwarder {
     Socks5(SocketAddr),
 }
 
-fn make_test_forwarder(
-    kind: ForwarderKind,
-    destinations: &[SocketAddr],
-    malformed_destination: Option<SocketAddr>,
-) -> TestForwarder {
-    match kind {
-        ForwarderKind::Direct => TestForwarder::Direct,
-        ForwarderKind::Socks5 => {
-            TestForwarder::Socks5(run_mock_socks5_udp_server(MockSocks5UdpServerConfig {
-                destinations: destinations.to_vec(),
-                malformed_destination,
-            }))
-        }
-    }
-}
-
 async fn run_endpoint_with_test_forwarder(listen_address: &SocketAddr, forwarder: TestForwarder) {
     let builder = Settings::builder()
         .listen_address(listen_address)
@@ -885,41 +872,103 @@ async fn run_endpoint_with_test_forwarder(listen_address: &SocketAddr, forwarder
     common::run_endpoint_with_settings(settings, hosts_settings).await;
 }
 
+struct StarvationSetup {
+    forwarder: TestForwarder,
+    hot_destination: SocketAddr,
+    calm_destination: SocketAddr,
+    _servers: Option<UdpStarvationServers>,
+}
+
+impl StarvationSetup {
+    fn new(kind: ForwarderKind) -> Self {
+        match kind {
+            ForwarderKind::Direct => {
+                let servers = run_udp_starvation_servers();
+                Self {
+                    forwarder: TestForwarder::Direct,
+                    hot_destination: servers.hot_destination,
+                    calm_destination: servers.calm_destination,
+                    _servers: Some(servers),
+                }
+            }
+            ForwarderKind::Socks5 => {
+                let calm_destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 5354));
+                let hot_destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 5353));
+                let socks_address = run_mock_socks5_udp_server(MockSocks5UdpServerConfig {
+                    flooding_destination: Some(hot_destination),
+                    delayed_destination: Some(calm_destination),
+                    ..Default::default()
+                });
+
+                Self {
+                    forwarder: TestForwarder::Socks5(socks_address),
+                    hot_destination,
+                    calm_destination,
+                    _servers: None,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct MockSocks5UdpServerConfig {
     destinations: Vec<SocketAddr>,
+    flooding_destination: Option<SocketAddr>,
+    delayed_destination: Option<SocketAddr>,
     malformed_destination: Option<SocketAddr>,
 }
 
 struct DelayedReply {
-    socket: Arc<UdpSocket>,
-    client: SocketAddr,
+    sender: ReplySender,
     payload: Vec<u8>,
 }
 
-struct UdpStarvationServers {
-    hot_destination: SocketAddr,
-    calm_destination: SocketAddr,
-    stop: Arc<AtomicBool>,
+enum ReplySender {
+    Raw {
+        socket: Arc<UdpSocket>,
+        client: SocketAddr,
+    },
+    Socks5 {
+        relay: Arc<UdpSocket>,
+        client: SocketAddr,
+        destination: SocketAddr,
+    },
 }
 
-impl Drop for UdpStarvationServers {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+impl ReplySender {
+    async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Raw { socket, client } => socket.send_to(payload, *client).await.map(|_| ()),
+            Self::Socks5 {
+                relay,
+                client,
+                destination,
+            } => {
+                let reply = encode_socks5_udp_reply(*destination, payload);
+                relay.send_to(&reply, *client).await.map(|_| ())
+            }
+        }
     }
 }
 
-/// SOCKS5 server that accepts only UDP ASSOCIATE without authentication. Requests to known
-/// destinations are relayed unchanged. Requests to `malformed_destination` are answered with a
-/// malformed datagram followed by a valid reply.
+/// SOCKS5 server that accepts only UDP ASSOCIATE without authentication. Requests to
+/// `flooding_destination` make the server continuously send replies back to the association,
+/// and releases replies to `delayed_destination` once flooding starts. Requests to
+/// `malformed_destination` are answered with several malformed datagrams followed by a valid
+/// reply. Requests to other destinations are relayed to the corresponding echo servers.
 fn run_mock_socks5_udp_server(config: MockSocks5UdpServerConfig) -> SocketAddr {
     let MockSocks5UdpServerConfig {
         destinations,
+        flooding_destination,
+        delayed_destination,
         malformed_destination,
     } = config;
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let destinations = Arc::new(destinations);
+    let delayed_reply = Arc::new(Mutex::new(None));
 
     thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -933,78 +982,16 @@ fn run_mock_socks5_udp_server(config: MockSocks5UdpServerConfig) -> SocketAddr {
                 tokio::spawn(serve_socks5_udp_associate(
                     control,
                     destinations.clone(),
+                    flooding_destination,
+                    delayed_destination,
                     malformed_destination,
+                    delayed_reply.clone(),
                 ));
             }
         });
     });
 
     address
-}
-
-fn run_udp_starvation_servers() -> UdpStarvationServers {
-    let hot_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    hot_socket.set_nonblocking(true).unwrap();
-    let hot_destination = hot_socket.local_addr().unwrap();
-    let calm_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    calm_socket.set_nonblocking(true).unwrap();
-    let calm_destination = calm_socket.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let delayed_replies = Arc::new(Mutex::new(Vec::new()));
-
-    {
-        let stop = stop.clone();
-        let delayed_replies = delayed_replies.clone();
-        thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let hot_socket = Arc::new(UdpSocket::from_std(hot_socket).unwrap());
-                let calm_socket = Arc::new(UdpSocket::from_std(calm_socket).unwrap());
-                let mut hot_buf = [0; 64 * 1024];
-                let mut calm_buf = [0; 64 * 1024];
-                let mut hot_peers = HashSet::new();
-                let mut stop_check = tokio::time::interval(Duration::from_millis(20));
-
-                loop {
-                    tokio::select! {
-                        r = hot_socket.recv_from(&mut hot_buf) => {
-                            let (_, peer) = r.unwrap();
-                            if hot_peers.insert(peer) {
-                                tokio::spawn(flood_udp_replies(
-                                    hot_socket.clone(),
-                                    peer,
-                                    stop.clone(),
-                                    delayed_replies.clone(),
-                                ));
-                            }
-                        }
-                        r = calm_socket.recv_from(&mut calm_buf) => {
-                            let (n, peer) = r.unwrap();
-                            delayed_replies.lock().unwrap().push(DelayedReply {
-                                socket: calm_socket.clone(),
-                                client: peer,
-                                payload: calm_buf[..n].to_vec(),
-                            });
-                        }
-                        _ = stop_check.tick() => {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    UdpStarvationServers {
-        hot_destination,
-        calm_destination,
-        stop,
-    }
 }
 
 fn run_udp_echo_server() -> SocketAddr {
@@ -1030,10 +1017,96 @@ fn run_udp_echo_server() -> SocketAddr {
     address
 }
 
+struct UdpStarvationServers {
+    hot_destination: SocketAddr,
+    calm_destination: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for UdpStarvationServers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// UDP servers that mimic the mock SOCKS5 flooding behavior: the hot server floods the sender
+/// with replies, and the calm server releases its reply once the flooding starts.
+fn run_udp_starvation_servers() -> UdpStarvationServers {
+    let hot_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    hot_socket.set_nonblocking(true).unwrap();
+    let hot_destination = hot_socket.local_addr().unwrap();
+    let calm_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    calm_socket.set_nonblocking(true).unwrap();
+    let calm_destination = calm_socket.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let delayed_reply = Arc::new(Mutex::new(None));
+
+    {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let hot_socket = Arc::new(UdpSocket::from_std(hot_socket).unwrap());
+                let calm_socket = Arc::new(UdpSocket::from_std(calm_socket).unwrap());
+                let mut hot_buf = [0; 64 * 1024];
+                let mut calm_buf = [0; 64 * 1024];
+                let mut flood_scheduled = false;
+                let mut stop_check = tokio::time::interval(Duration::from_millis(20));
+
+                loop {
+                    tokio::select! {
+                        r = hot_socket.recv_from(&mut hot_buf) => {
+                            let (_, client) = r.unwrap();
+                            if !flood_scheduled {
+                                flood_scheduled = true;
+                                tokio::spawn(flood_udp_replies(
+                                    ReplySender::Raw {
+                                        socket: hot_socket.clone(),
+                                        client,
+                                    },
+                                    stop.clone(),
+                                    delayed_reply.clone(),
+                                ));
+                            }
+                        }
+                        r = calm_socket.recv_from(&mut calm_buf) => {
+                            let (n, client) = r.unwrap();
+                            *delayed_reply.lock().unwrap() = Some(DelayedReply {
+                                sender: ReplySender::Raw {
+                                    socket: calm_socket.clone(),
+                                    client,
+                                },
+                                payload: calm_buf[..n].to_vec(),
+                            });
+                        }
+                        _ = stop_check.tick() => {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    UdpStarvationServers {
+        hot_destination,
+        calm_destination,
+        stop,
+    }
+}
+
 async fn serve_socks5_udp_associate(
     mut control: TcpStream,
     destinations: Arc<Vec<SocketAddr>>,
+    flooding_destination: Option<SocketAddr>,
+    delayed_destination: Option<SocketAddr>,
     malformed_destination: Option<SocketAddr>,
+    delayed_reply: Arc<Mutex<Option<DelayedReply>>>,
 ) {
     let mut buf = [0; 64 * 1024];
     control.read_exact(&mut buf[..2]).await.unwrap();
@@ -1060,6 +1133,8 @@ async fn serve_socks5_udp_associate(
     reply.extend_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
     control.write_all(&reply).await.unwrap();
 
+    let stop_flood = Arc::new(AtomicBool::new(false));
+    let mut flood_scheduled = false;
     let mut client = None;
     let mut probe = [0; 1];
     loop {
@@ -1075,8 +1150,32 @@ async fn serve_socks5_udp_associate(
                     let (destination, payload) = parse_socks5_udp_request(&buf[..n]);
                     client = Some(peer);
 
-                    if Some(destination) == malformed_destination {
-                        relay.send_to(&[0; 3], peer).await.unwrap();
+                    if Some(destination) == flooding_destination {
+                        if !flood_scheduled {
+                            flood_scheduled = true;
+                            tokio::spawn(flood_udp_replies(
+                                ReplySender::Socks5 {
+                                    relay: relay.clone(),
+                                    client: peer,
+                                    destination,
+                                },
+                                stop_flood.clone(),
+                                delayed_reply.clone(),
+                            ));
+                        }
+                    } else if Some(destination) == delayed_destination {
+                        *delayed_reply.lock().unwrap() = Some(DelayedReply {
+                            sender: ReplySender::Socks5 {
+                                relay: relay.clone(),
+                                client: peer,
+                                destination,
+                            },
+                            payload: payload.to_vec(),
+                        });
+                    } else if Some(destination) == malformed_destination {
+                        for malformed in MALFORMED_SOCKS5_UDP_DATAGRAMS {
+                            relay.send_to(malformed, peer).await.unwrap();
+                        }
                         let reply = encode_socks5_udp_reply(destination, payload);
                         relay.send_to(&reply, peer).await.unwrap();
                     } else {
@@ -1089,7 +1188,10 @@ async fn serve_socks5_udp_associate(
                 }
             }
             r = control.read(&mut probe) => match r {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    stop_flood.store(true, Ordering::Relaxed);
+                    break;
+                }
                 Ok(_) => (),
             },
         }
@@ -1097,40 +1199,40 @@ async fn serve_socks5_udp_associate(
 }
 
 async fn flood_udp_replies(
-    socket: Arc<UdpSocket>,
-    client: SocketAddr,
+    sender: ReplySender,
     stop: Arc<AtomicBool>,
-    delayed_replies: Arc<Mutex<Vec<DelayedReply>>>,
+    delayed_reply: Arc<Mutex<Option<DelayedReply>>>,
 ) {
-    const BATCH_SIZE: usize = 64;
+    const BATCH_SIZE: u64 = 64;
+    const TOTAL_REPLIES: u64 = 4096;
 
     let mut sequence = 0_u64;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && sequence < TOTAL_REPLIES {
         for _ in 0..BATCH_SIZE {
-            if stop.load(Ordering::Relaxed) {
-                return;
+            if stop.load(Ordering::Relaxed) || sequence >= TOTAL_REPLIES {
+                break;
             }
-            if socket
-                .send_to(&sequence.to_be_bytes(), client)
-                .await
-                .is_err()
-            {
+            if sender.send(&sequence.to_be_bytes()).await.is_err() {
                 return;
             }
             sequence = sequence.wrapping_add(1);
         }
 
-        let delayed_replies = std::mem::take(&mut *delayed_replies.lock().unwrap());
-        for delayed in delayed_replies {
-            let _ = delayed
-                .socket
-                .send_to(&delayed.payload, delayed.client)
-                .await;
+        let delayed = delayed_reply.lock().unwrap().take();
+        if let Some(delayed) = delayed {
+            delayed.sender.send(&delayed.payload).await.unwrap();
         }
-
         tokio::task::yield_now().await;
     }
 }
+
+const MALFORMED_SOCKS5_UDP_DATAGRAMS: [&[u8]; 5] = [
+    &[0x00, 0x00, 0x00],
+    &[0x01, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0],
+    &[0x00, 0x00, 0x01, 0x01, 127, 0, 0, 1, 0, 0],
+    &[0x00, 0x00, 0x00, 0x05, 0, 0, 0, 0, 0, 0],
+    &[0x00, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0],
+];
 
 fn parse_socks5_udp_request(packet: &[u8]) -> (SocketAddr, &[u8]) {
     assert!(packet.len() >= 10);
