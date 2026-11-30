@@ -19,8 +19,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [Fix] HTTP/3 responses that allow content, including `Content-Length: 0` error responses, no longer stall without EOF when packet loss occurs near the end of the response. The endpoint queues the final close as an empty DATA frame with FIN and retries until send capacity is available.
 - [Fix] Forwarded responses with status `205 Reset Content` are now sent bodyless with `Content-Length: 0` on HTTP/1.1, HTTP/2 and HTTP/3.
 
-### Security
-
 ## [1.3.2-rc.1] - 2026-11-26
 
 ### Added
