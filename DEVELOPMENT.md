@@ -37,7 +37,6 @@ For running linters and tests, you additionally need:
   `scripts/` with the `python3` found on `PATH`
     - macOS: `brew install python`
     - Linux (Debian/Ubuntu): `apt install python3`
-    - On Python 3.9 or 3.10, install the `tomli` fallback: `pip install tomli`
 - Node.js version 22.12 or higher
     - macOS: `brew install node`
     - Linux (Debian/Ubuntu): `apt install nodejs`
