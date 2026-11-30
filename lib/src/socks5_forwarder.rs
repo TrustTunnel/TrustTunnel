@@ -374,6 +374,16 @@ impl DatagramSource {
             Err(socks5_client::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
                 return Ok(None)
             }
+            Err(socks5_client::Error::Protocol(e)) => {
+                log_id!(
+                    debug,
+                    self.shared.id,
+                    "Dropping malformed UDP datagram: source={} error={}",
+                    source,
+                    e
+                );
+                return Ok(None);
+            }
             Err(e) => return Err(socks_to_io_error(e)),
         };
         buffer.truncate(n);

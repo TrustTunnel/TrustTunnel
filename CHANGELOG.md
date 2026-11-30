@@ -18,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - [Fix] SOCKS5 forwarder (`forward_protocol.socks5`): UDP replies are no longer dropped when a client has more than one UDP association. Previously only the first association of a session received replies, which broke e.g. DNS over UDP shortly after connecting.
 - [Fix] SOCKS5 forwarder (`forward_protocol.socks5`): a continuously busy UDP association no longer starves other associations of the same session.
+- [Fix] SOCKS5 forwarder (`forward_protocol.socks5`): a malformed UDP datagram from the relay is now dropped individually instead of closing the whole UDP association.
+- [Fix] UDP forwarder (`forward_protocol.direct`): a continuously busy UDP association no longer starves other associations.
 
 ### Security
 

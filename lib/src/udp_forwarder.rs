@@ -8,7 +8,6 @@ use std::collections::{HashMap, LinkedList};
 use std::io;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
@@ -22,6 +21,8 @@ struct Connection {
 
 type Connections = HashMap<forwarder::UdpDatagramMeta, Connection>;
 
+const READ_BUDGET: usize = 32;
+
 struct MultiplexerShared {
     connections: Mutex<Connections>,
     context: Arc<core::Context>,
@@ -32,6 +33,8 @@ struct MultiplexerSource {
     wake_rx: sync::mpsc::Receiver<()>,
     pending_closures: LinkedList<(forwarder::UdpDatagramMeta, io::Error)>,
     parent_id_chain: log_utils::IdChain<u64>,
+    poll_cursor: usize,
+    reads_since_yield: usize,
 }
 
 struct MultiplexerSink {
@@ -66,6 +69,8 @@ pub(crate) fn make_multiplexer(
             wake_rx,
             pending_closures: Default::default(),
             parent_id_chain: id,
+            poll_cursor: 0,
+            reads_since_yield: 0,
         }),
         Box::new(MultiplexerSink { shared, wake_tx }),
     ))
@@ -125,6 +130,9 @@ impl MultiplexerSource {
     }
 
     async fn poll_events(&mut self) -> io::Result<Option<PollStatus>> {
+        let cursor = self.poll_cursor;
+        self.poll_cursor = self.poll_cursor.wrapping_add(1);
+
         let futures = {
             type Future = Box<
                 dyn futures::Future<Output = Result<forwarder::UdpDatagramMeta, SocketError>>
@@ -135,7 +143,13 @@ impl MultiplexerSource {
             let mut futures: Vec<Pin<Future>> = Vec::with_capacity(1 + connections.len());
             // add always pending future to avoid a busy loop in case of connection absence
             futures.push(Box::pin(futures::future::pending()));
-            for (meta, conn) in connections.deref() {
+            let mut entries: Vec<_> = connections.iter().collect();
+            let entries_len = entries.len();
+            // Rotate the starting connection so that a busy one cannot starve the others.
+            if entries_len != 0 {
+                entries.rotate_left(cursor % entries_len);
+            }
+            for (meta, conn) in entries {
                 futures.push(Box::pin(listen_socket_read(*meta, conn.socket.clone())));
             }
             futures
@@ -214,6 +228,13 @@ impl datagram_pipe::Source for MultiplexerSource {
 
     async fn read(&mut self) -> io::Result<forwarder::UdpDatagramReadStatus> {
         loop {
+            // Yield periodically so that the I/O driver can report readiness of other
+            // connections even when the current one always has datagrams queued.
+            if self.reads_since_yield >= READ_BUDGET {
+                self.reads_since_yield = 0;
+                tokio::task::yield_now().await;
+            }
+
             if let Some((meta, error)) = self.pending_closures.pop_front() {
                 return Ok(forwarder::UdpDatagramReadStatus::UdpClose(meta, error));
             }
@@ -222,6 +243,7 @@ impl datagram_pipe::Source for MultiplexerSource {
                 None => (),
                 Some(PollStatus::PendingRead(meta)) => {
                     if let Some(x) = self.read_pending_socket(&meta) {
+                        self.reads_since_yield += 1;
                         return Ok(x);
                     }
                 }
