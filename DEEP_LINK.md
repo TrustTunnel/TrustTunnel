@@ -130,7 +130,11 @@ tag is absent, the client uses `chrome`.
 3. Boolean fields that match their default value MAY be omitted to save space.
 4. A parser MUST reject a payload that is missing any required field and does
    not contain a `subscription_url` tag.
-5. Encoders conforming to this document MUST emit `version` = 2.
+5. Encoders conforming to this document MUST emit `version` = 1 when every
+   required field is present, even if `subscription_url` is also present, so
+   parsers that only support version 1 can import the link (they ignore tag
+   `0x0E`). Encoders MUST emit `version` = 2 only when a required field is
+   omitted because `subscription_url` is present.
 6. When tag `0x0E` (`subscription_url`) is present, any other tag MAY be
    omitted. A "subscription-only" payload contains only tags `0x00` and
    `0x0E`; clients importing it must complete a successful subscription fetch

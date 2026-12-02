@@ -176,7 +176,12 @@ impl fmt::Display for TlsProfile {
     }
 }
 
+/// Maximum deep-link format version this crate can decode.
 pub const CURRENT_VERSION: u64 = 2;
+
+/// Version emitted when the payload carries every static connection field,
+/// so parsers predating format version 2 can still import it.
+const STATIC_FIELDS_VERSION: u64 = 1;
 
 /// TrustTunnel deep-link configuration.
 ///
@@ -224,6 +229,21 @@ impl DeepLinkConfig {
             }
             return Ok(());
         }
+        self.validate_static_fields()
+    }
+
+    /// Lowest format version able to import this configuration: version 2
+    /// is needed only when static connection fields are omitted in favor of
+    /// `subscription_url`.
+    pub fn min_version(&self) -> u64 {
+        if self.validate_static_fields().is_ok() {
+            STATIC_FIELDS_VERSION
+        } else {
+            CURRENT_VERSION
+        }
+    }
+
+    fn validate_static_fields(&self) -> Result<()> {
         if self.hostname.as_deref().is_none_or(str::is_empty) {
             return Err(DeepLinkError::MissingRequiredField("hostname"));
         }

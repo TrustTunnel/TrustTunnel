@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Deep-links are encoded as format version 1 again unless they omit static connection parameters in favor of `subscription_url`, so clients that only support version 1 can import them.
+
 ### Security
 
 ## [1.3.2-rc.1] - 2026-11-26

@@ -76,7 +76,8 @@ The `DeepLinkConfig` struct supports the following fields:
 | `subscription_url` | `Option<String>` | No | None | HTTPS subscription URL (v2) |
 
 \* Required unless `subscription_url` is present (format version 2); when it
-is, the static connection parameters are optional fallback.
+is, the static connection parameters are optional fallback. The encoder emits
+version 1 whenever all of them are present and version 2 otherwise.
 
 The reference script `scripts/config_to_deeplink.py` also accepts the
 deprecated client-config alias `default` for `boringssl`.

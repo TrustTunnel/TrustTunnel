@@ -90,6 +90,10 @@ TAG_CLIENT_RANDOM_AUTH_KEY = 0x0F
 TAG_TLS_PROFILE            = 0x10
 
 CURRENT_VERSION = 2
+# Emitted when every static connection field is present, so parsers predating
+# format version 2 can still import the link.
+STATIC_FIELDS_VERSION = 1
+STATIC_FIELDS = ("hostname", "username", "password", "addresses")
 
 PROTOCOL_MAP = {"http2": 0x01, "http3": 0x02}
 
@@ -131,7 +135,9 @@ def encode_config(cfg: dict) -> bytes:
         raise ValueError("subscription_url must be an https:// URL")
 
     # Version tag
-    buf += tlv(0x00, encode_varint(CURRENT_VERSION))
+    has_static_fields = all(cfg.get(key) for key in STATIC_FIELDS)
+    version = STATIC_FIELDS_VERSION if has_static_fields else CURRENT_VERSION
+    buf += tlv(0x00, encode_varint(version))
 
     # Static connection parameters (required unless subscription_url is present)
     for tag, key in [

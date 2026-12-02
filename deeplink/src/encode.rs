@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::types::{DeepLinkConfig, Protocol, TlvTag, CURRENT_VERSION};
+use crate::types::{DeepLinkConfig, Protocol, TlvTag};
 use crate::varint::encode_varint;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
@@ -50,8 +50,7 @@ pub fn encode_tlv_payload(config: &DeepLinkConfig) -> Result<Vec<u8>> {
 
     let mut payload = Vec::new();
 
-    // Version tag
-    let version_bytes = encode_varint(CURRENT_VERSION)?;
+    let version_bytes = encode_varint(config.min_version())?;
     payload.extend(encode_tlv(TlvTag::Version, &version_bytes)?);
 
     // Static connection parameters: emitted when present (omitted in the
@@ -294,6 +293,49 @@ mod tests {
 
         assert!(uri.starts_with(PREFIX));
         assert!(!uri.contains('='));
+    }
+
+    fn encoded_version(config: &DeepLinkConfig) -> u64 {
+        let payload = encode_tlv_payload(config).unwrap();
+        assert_eq!(payload[0], TlvTag::Version.as_u8());
+        let (len, after_len) = crate::varint::decode_varint(&payload, 1).unwrap();
+        let (version, _) =
+            crate::varint::decode_varint(&payload[after_len..after_len + len as usize], 0).unwrap();
+        version
+    }
+
+    fn static_builder() -> crate::types::DeepLinkConfigBuilder {
+        DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .username("alice".to_string())
+            .password("secret".to_string())
+    }
+
+    #[test]
+    fn test_encode_emits_version_1_without_subscription() {
+        let config = static_builder().build().unwrap();
+        assert_eq!(encoded_version(&config), 1);
+    }
+
+    #[test]
+    fn test_encode_emits_version_1_for_subscription_with_static_fallback() {
+        let config = static_builder()
+            .subscription_url(Some("https://vpn.example.com/subscription".to_string()))
+            .build()
+            .unwrap();
+        assert_eq!(encoded_version(&config), 1);
+    }
+
+    #[test]
+    fn test_encode_emits_version_2_for_subscription_with_partial_static_fields() {
+        let config = DeepLinkConfig::builder()
+            .hostname("vpn.example.com".to_string())
+            .addresses(vec!["1.2.3.4:443".to_string()])
+            .subscription_url(Some("https://vpn.example.com/subscription".to_string()))
+            .build()
+            .unwrap();
+        assert_eq!(encoded_version(&config), 2);
     }
 
     #[test]
