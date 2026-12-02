@@ -130,7 +130,7 @@ pub fn encode_tlv_payload(config: &DeepLinkConfig) -> Result<Vec<u8>> {
         payload.extend(encode_tlv(TlvTag::DnsUpstreams, &value)?);
     }
 
-    // subscription_url (optional, format v2)
+    // subscription_url (optional, tag 0x0E)
     if let Some(ref url) = config.subscription_url {
         payload.extend(encode_string_field(TlvTag::SubscriptionUrl, url)?);
     }

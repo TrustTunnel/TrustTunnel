@@ -208,7 +208,7 @@ def encode_config(cfg: dict) -> bytes:
     if dns:
         buf += tlv(TAG_DNS_UPSTREAMS, encode_string_array(dns))
 
-    # subscription_url (optional, format v2)
+    # subscription_url (optional, tag 0x0E)
     if subscription_url:
         buf += tlv(TAG_SUBSCRIPTION_URL, subscription_url.encode())
 

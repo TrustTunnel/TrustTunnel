@@ -209,7 +209,8 @@ pub struct DeepLinkConfig {
     pub dns_upstreams: Vec<String>,
     /// HTTPS subscription URL (may embed HTTP Basic Auth credentials).
     /// When present, the static connection parameters are optional fallback
-    /// for the initial connection attempt (format version 2).
+    /// for the initial connection attempt; omitting any of them requires
+    /// format version 2.
     pub subscription_url: Option<String>,
 }
 
