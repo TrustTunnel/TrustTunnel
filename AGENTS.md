@@ -45,6 +45,8 @@ vpn-libs-endpoint/
 ├── scripts/                   # Automation scripts
 │   ├── hooks/pre-commit       # Git pre-commit hook (lint + test)
 │   ├── install.sh             # Release installation script
+│   ├── prepare_install_script.sh      # Stamp the release version into install.sh
+│   ├── prepare_install_script_test.sh # Test the version substitution
 │   └── trusttunnel.service.template  # systemd service template
 ├── bamboo-specs/              # Bamboo CI pipeline definitions
 ├── .github/workflows/         # GitHub Actions (test, md-lint, security-audit, bench)
@@ -73,6 +75,8 @@ vpn-libs-endpoint/
 - `make endpoint/gen_client_config CLIENT_NAME=<name> ENDPOINT_ADDRESS=<ip:port>` -
   generate client configuration for distribution
 - `make test` - run the full test suite (`cargo test --workspace`)
+- `make test-install-script` - test the install script syntax and version
+  substitution
 - `make lint` - run all linters (`lint-rust` + `lint-md`)
 - `make lint-rust` - check Rust formatting and run clippy
   (`cargo fmt --all -- --check` and `cargo clippy -- -D warnings`)

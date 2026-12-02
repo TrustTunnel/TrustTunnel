@@ -123,6 +123,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Test install script preparation
+        run: |
+          sh -n scripts/install.sh
+          scripts/prepare_install_script_test.sh
+
       - name: Configure sccache
         uses: AdguardTeam/sccache-action@main
 
