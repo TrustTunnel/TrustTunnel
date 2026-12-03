@@ -339,6 +339,28 @@ async fn fetch(
     common::do_get_request(stream, http::Version::HTTP_11, &url, &headers).await
 }
 
+async fn fetch_h2(
+    endpoint_address: &SocketAddr,
+    auth: Option<&str>,
+) -> (http::response::Parts, bytes::Bytes) {
+    let stream = common::establish_tls_connection(
+        common::MAIN_DOMAIN_NAME,
+        endpoint_address,
+        Some(net_utils::HTTP2_ALPN.as_bytes()),
+    )
+    .await;
+    let url = format!(
+        "https://{}:{}/subscription",
+        common::MAIN_DOMAIN_NAME,
+        endpoint_address.port()
+    );
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(a) = auth {
+        headers.push(("authorization", a));
+    }
+    common::do_get_request(stream, http::Version::HTTP_2, &url, &headers).await
+}
+
 fn assert_content_length_zero(headers: &http::HeaderMap) {
     assert_eq!(
         headers
@@ -528,15 +550,12 @@ async fn post_with_credentials_returns_405() {
             common::MAIN_DOMAIN_NAME,
             endpoint_address.port()
         );
-        let (mut request, conn) = hyper::client::conn::Builder::new()
-            .handshake(stream)
-            .await
-            .unwrap();
+        let (mut request, conn) = common::connect_http1(stream).await;
         let exchange = async {
-            let req = hyper::Request::post(&url)
+            let req = http::Request::post(&url)
                 .version(http::Version::HTTP_11)
                 .header("authorization", ALICE_BASIC)
-                .body(hyper::Body::empty())
+                .body(common::EmptyBody::new())
                 .unwrap();
             request.send_request(req).await.unwrap()
         };
@@ -681,42 +700,14 @@ async fn get_h2_authenticated_returns_json() {
 
     let client_task = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let stream = common::establish_tls_connection(
-            common::MAIN_DOMAIN_NAME,
-            &endpoint_address,
-            Some(net_utils::HTTP2_ALPN.as_bytes()),
-        )
-        .await;
-        let url = format!(
-            "https://{}:{}/subscription",
-            common::MAIN_DOMAIN_NAME,
-            endpoint_address.port()
-        );
-        // Verify the HTTP/2 path routes to the subscription handler and
-        // authenticates. The test harness cannot read a streamed H2 response
-        // body (the connection driver is an independent task), so body content
-        // is asserted over HTTP/1.1 in get_with_valid_credentials_*.
-        let (mut request_sender, conn) = hyper::client::conn::Builder::new()
-            .http2_only(true)
-            .handshake(stream)
-            .await
-            .unwrap();
-        let exchange = async {
-            let req = hyper::Request::builder()
-                .method("GET")
-                .uri(&url)
-                .version(http::Version::HTTP_2)
-                .header("authorization", ALICE_BASIC)
-                .body(hyper::Body::empty())
-                .unwrap();
-            request_sender.send_request(req).await.unwrap()
-        };
-        futures::pin_mut!(exchange);
-        let response = match future::select(conn, exchange).await {
-            future::Either::Left((_r, exchange)) => exchange.await,
-            future::Either::Right((response, _)) => response,
-        };
-        assert_eq!(response.status(), http::StatusCode::OK);
+        let (parts, body) = fetch_h2(&endpoint_address, Some(ALICE_BASIC)).await;
+        assert_eq!(parts.status, http::StatusCode::OK);
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("\"version\":1"));
+        assert!(body.contains("\"hostname\":\"localhost\""));
+        assert!(body.contains("\"address\":\"203.0.113.1:443\""));
+        assert!(body.contains("\"username\":\"alice\""));
+        assert!(body.contains("\"password\":\"secret\""));
     };
 
     tokio::select! {
@@ -737,38 +728,10 @@ async fn get_h2_without_credentials_returns_401_with_content_length() {
 
     let client_task = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let stream = common::establish_tls_connection(
-            common::MAIN_DOMAIN_NAME,
-            &endpoint_address,
-            Some(net_utils::HTTP2_ALPN.as_bytes()),
-        )
-        .await;
-        let url = format!(
-            "https://{}:{}/subscription",
-            common::MAIN_DOMAIN_NAME,
-            endpoint_address.port()
-        );
-        let (mut request_sender, conn) = hyper::client::conn::Builder::new()
-            .http2_only(true)
-            .handshake(stream)
-            .await
-            .unwrap();
-        let exchange = async {
-            let req = hyper::Request::builder()
-                .method("GET")
-                .uri(&url)
-                .version(http::Version::HTTP_2)
-                .body(hyper::Body::empty())
-                .unwrap();
-            request_sender.send_request(req).await.unwrap()
-        };
-        futures::pin_mut!(exchange);
-        let response = match future::select(conn, exchange).await {
-            future::Either::Left((_r, exchange)) => exchange.await,
-            future::Either::Right((response, _)) => response,
-        };
-        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
-        assert_content_length_zero(response.headers());
+        let (parts, body) = fetch_h2(&endpoint_address, None).await;
+        assert_eq!(parts.status, http::StatusCode::UNAUTHORIZED);
+        assert_content_length_zero(&parts.headers);
+        assert!(!body.windows(6).any(|w| w == b"secret"));
     };
 
     tokio::select! {
@@ -943,20 +906,20 @@ async fn fetch_dedicated(
     common::do_get_request(stream, http::Version::HTTP_11, &url, &headers).await
 }
 
-async fn post_dedicated(endpoint_address: &SocketAddr, auth: &str) -> http::Response<hyper::Body> {
+async fn post_dedicated(
+    endpoint_address: &SocketAddr,
+    auth: &str,
+) -> http::Response<hyper::body::Incoming> {
     let stream =
         common::establish_tls_connection(common::SUBSCRIPTION_DOMAIN_NAME, endpoint_address, None)
             .await;
     let url = dedicated_url(endpoint_address, "/subscription");
-    let (mut request, conn) = hyper::client::conn::Builder::new()
-        .handshake(stream)
-        .await
-        .unwrap();
+    let (mut request, conn) = common::connect_http1(stream).await;
     let exchange = async {
-        let req = hyper::Request::post(&url)
+        let req = http::Request::post(&url)
             .version(http::Version::HTTP_11)
             .header("authorization", auth)
-            .body(hyper::Body::empty())
+            .body(common::EmptyBody::new())
             .unwrap();
         request.send_request(req).await.unwrap()
     };
@@ -1015,18 +978,14 @@ async fn dedicated_host_serves_json_over_h2() {
         )
         .await;
         let url = dedicated_url(&endpoint_address, "/subscription");
-        let (mut request_sender, conn) = hyper::client::conn::Builder::new()
-            .http2_only(true)
-            .handshake(stream)
-            .await
-            .unwrap();
+        let (mut request_sender, conn) = common::connect_http2(stream).await;
         let exchange = async {
-            let req = hyper::Request::builder()
+            let req = http::Request::builder()
                 .method("GET")
                 .uri(&url)
                 .version(http::Version::HTTP_2)
                 .header("authorization", ALICE_BASIC)
-                .body(hyper::Body::empty())
+                .body(common::EmptyBody::new())
                 .unwrap();
             request_sender.send_request(req).await.unwrap()
         };
@@ -1065,7 +1024,7 @@ async fn dedicated_host_serves_json_over_h3() {
         .await;
         let request = http::Request::get(dedicated_url(&endpoint_address, "/subscription"))
             .header("authorization", ALICE_BASIC)
-            .body(hyper::Body::empty())
+            .body(common::EmptyBody::new())
             .unwrap();
         let (parts, body) = session.exchange(request).await;
         assert_eq!(parts.status, http::StatusCode::OK);
@@ -1268,7 +1227,7 @@ async fn assert_h3_served(server_name: &str, endpoint_address: &SocketAddr, path
         endpoint_address.port(),
         path
     ))
-    .body(hyper::Body::empty())
+    .body(common::EmptyBody::new())
     .unwrap();
     let (parts, _) = session.exchange(request).await;
     assert_eq!(parts.status, http::StatusCode::OK);
@@ -1281,7 +1240,7 @@ async fn assert_h3_not_served(server_name: &str, endpoint_address: &SocketAddr) 
         server_name,
         endpoint_address.port()
     ))
-    .body(hyper::Body::empty())
+    .body(common::EmptyBody::new())
     .unwrap();
     session.send_request(request).await;
 
@@ -1350,7 +1309,7 @@ async fn deny_all_rules_do_not_affect_dedicated_host_over_h3() {
         .await;
         let request = http::Request::get(dedicated_url(&endpoint_address, "/subscription"))
             .header("authorization", ALICE_BASIC)
-            .body(hyper::Body::empty())
+            .body(common::EmptyBody::new())
             .unwrap();
         let (parts, body) = session.exchange(request).await;
         assert_eq!(parts.status, http::StatusCode::OK);

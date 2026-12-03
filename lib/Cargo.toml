@@ -20,9 +20,9 @@ bytes = "1.4.0"
 chrono = { version = "0.4.26", default-features = false, features = ["clock"] }
 dynfmt = { version = "0.1.5", features = ["curly"], default-features = false }
 futures = "0.3.28"
-h2 = "0.3.26"
+h2 = "0.4.16"
 hex = "0.4.3"
-http = "0.2.9"
+http = "1.0"
 httparse = "1.8.0"
 ipnet = "2.9"
 lazy_static = "1.4.0"
@@ -48,7 +48,10 @@ boring = "4"
 trusttunnel-deeplink = { path = "../deeplink" }
 
 [dev-dependencies]
-hyper = { version = "0.14.26", features = ["http1", "http2", "client", "server", "runtime", "stream"] }
+http-body = "1.1"
+http-body-util = "0.1.5"
+hyper = { version = "1.11", features = ["http1", "http2", "client", "server"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
 rustls = { version = "0.23.37", features = ["logging"] }
 tempfile = "3"
 toml = { version = "0.7.4", default-features = false, features = ["parse"] }
