@@ -1,6 +1,7 @@
 use bytes::BufMut;
 use futures::{future, FutureExt, StreamExt};
 use http::Request;
+use hyper_util::rt::TokioIo;
 use log::info;
 use std::collections::HashMap;
 use std::future::Future;
@@ -456,7 +457,7 @@ async fn h3_tcp_download() {
         let (response, _) = conn
             .exchange(
                 Request::connect(server_address.to_string())
-                    .body(hyper::Body::empty())
+                    .body(common::EmptyBody::new())
                     .unwrap(),
             )
             .await;
@@ -495,7 +496,7 @@ async fn h3_tcp_upload() {
         let (response, _) = conn
             .exchange(
                 Request::connect(server_address.to_string())
-                    .body(hyper::Body::empty())
+                    .body(common::EmptyBody::new())
                     .unwrap(),
             )
             .await;
@@ -529,7 +530,7 @@ async fn h3_udp_download() {
         let (response, _) = conn
             .exchange(
                 Request::connect("_udp2")
-                    .body(hyper::Body::empty())
+                    .body(common::EmptyBody::new())
                     .unwrap(),
             )
             .await;
@@ -572,7 +573,7 @@ async fn h3_udp_upload() {
         let (response, _) = conn
             .exchange(
                 Request::connect("_udp2")
-                    .body(hyper::Body::empty())
+                    .body(common::EmptyBody::new())
                     .unwrap(),
             )
             .await;
@@ -605,10 +606,7 @@ async fn make_h1_tunnel(
     let stream =
         common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &endpoint_address, None).await;
 
-    let (mut request, conn) = hyper::client::conn::Builder::new()
-        .handshake(stream)
-        .await
-        .unwrap();
+    let (mut request, conn) = common::connect_http1(stream).await;
 
     let conn_driver = async move { conn.await.unwrap() }.boxed();
 
@@ -617,13 +615,13 @@ async fn make_h1_tunnel(
             .version(http::Version::HTTP_11)
             .method(http::Method::CONNECT)
             .uri(server_address)
-            .body(hyper::Body::empty())
+            .body(common::EmptyBody::new())
             .unwrap();
         let response = request.send_request(rr).await.unwrap();
         info!("CONNECT response: {:?}", response);
         assert_eq!(response.status(), http::StatusCode::OK);
 
-        hyper::upgrade::on(response).await.unwrap()
+        TokioIo::new(hyper::upgrade::on(response).await.unwrap())
     }
     .boxed();
 
@@ -644,11 +642,7 @@ async fn make_h2_tunnel(
     )
     .await;
 
-    let (mut request, conn) = hyper::client::conn::Builder::new()
-        .http2_only(true)
-        .handshake(stream)
-        .await
-        .unwrap();
+    let (mut request, conn) = common::connect_http2(stream).await;
 
     let conn_driver = async move { conn.await.unwrap() }.boxed();
 
@@ -657,13 +651,13 @@ async fn make_h2_tunnel(
             .version(http::Version::HTTP_2)
             .method(http::Method::CONNECT)
             .uri(server_address)
-            .body(hyper::Body::empty())
+            .body(common::EmptyBody::new())
             .unwrap();
         let response = request.send_request(rr).await.unwrap();
         info!("CONNECT response: {:?}", response);
         assert_eq!(response.status(), http::StatusCode::OK);
 
-        hyper::upgrade::on(response).await.unwrap()
+        TokioIo::new(hyper::upgrade::on(response).await.unwrap())
     }
     .boxed();
 

@@ -3,10 +3,14 @@ name: Prepare release
 # Delegates to the shared prepare-release workflow in native-libs-common, which
 # resolves the version (explicit `version` input, or auto-increment of the last
 # released version in CHANGELOG.md), rolls the changelog, and opens a
-# release-bump PR (via Octopass). Merging that PR triggers tag-on-merge.yml.
+# release-bump PR (via Octopass). Merging that PR triggers publish-release.yml.
 #
 # Source files are NOT version-bumped: the released version comes from the git
 # tag and is injected into the binary at build time via build.rs.
+#
+# For a stable release, update-install-script adds a second commit to the
+# release PR that bumps the default version in scripts/install.sh. It uses the
+# `version` output of the shared workflow.
 
 on:
   workflow_dispatch:
@@ -29,3 +33,62 @@ jobs:
       id-token: write
     with:
       version: ${{ inputs.version }}
+
+  update-install-script:
+    name: Update install script in release PR
+    needs: prepare-release
+    if: >-
+      github.repository == 'AdGuardSoftwareLimited/trusttunnel-endpoint' &&
+      needs.prepare-release.result == 'success'
+    runs-on: [team-libs]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Resolve version
+        id: version
+        env:
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VERSION" ]; then
+            echo "::error::prepare-release workflow did not return a version" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          case "$VERSION" in
+            *-*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "skip=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Checkout release branch
+        if: steps.version.outputs.skip == 'false'
+        uses: actions/checkout@v6
+        with:
+          ref: release-bump/v${{ steps.version.outputs.version }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout base branch
+        if: steps.version.outputs.skip == 'false'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}
+          path: base
+          persist-credentials: false
+
+      - name: Update install script
+        if: steps.version.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e -x
+          sh base/scripts/prepare_install_script.sh scripts/install.sh "$VERSION"
+
+      - name: Commit and push
+        if: steps.version.outputs.skip == 'false'
+        uses: AdGuardSoftwareLimited/actions/actions/protected-push@master
+        with:
+          branch: release-bump/v${{ steps.version.outputs.version }}
+          commit-message: Update install script to v${{ steps.version.outputs.version }}
+          files: scripts/install.sh

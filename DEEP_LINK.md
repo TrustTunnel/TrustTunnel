@@ -5,14 +5,17 @@ endpoint configurations between devices and applications.
 
 Status: version 2
 
-- version 2: Added the subscription_url field; static connection parameters
-  are optional when it is present.
+- version 2: The static connection parameters (`hostname`, `addresses`,
+  `username`, `password`) may be omitted when tag `0x0E` (`subscription_url`)
+  is present.
 - version 1: Added fields for version, server display name, and DNS upstreams.
 - draft 2: Changed format to tt://? to use case-sensitive URL part (query) instead of case-insensitive (host)
 - draft 1: Initial specification
 
-Version 2 shipped with `subscription_url`. The optional tags `0x0F`
-(`client_random_auth_key`) and `0x10` (`tls_profile`) were added later
+Tag `0x0E` (`subscription_url`) was introduced together with version 2, but
+the tag itself does not require version 2: a version-1 payload that carries all
+four static connection parameters may also carry `0x0E`. The optional tags
+`0x0F` (`client_random_auth_key`) and `0x10` (`tls_profile`) were added later
 without changing the version. Clients that do not implement a tag ignore it
 and fall back to their default behavior.
 
@@ -110,10 +113,10 @@ in one or two bytes.
 | `0x0F` | `client_random_auth_key` | String | UTF-8 hex-encoded auth key; the client derives its TLS `client_random` from it and the SNI | no |
 | `0x10` | `tls_profile` | Byte | 1 byte: `0x00` = `chrome`, `0x01` = `chrome_canary`, `0x02` = `safari`, `0x03` = `firefox`, `0x04` = `okhttp`, `0x05` = `openssl`, `0x06` = `boringssl` (no mimicry) | no (default `chrome`) |
 
-\* Required unless the `subscription_url` tag (`0x0E`) is present. When
-`subscription_url` is present, all static connection parameters are OPTIONAL
-and serve as a fallback for the initial connection attempt if the first
-subscription fetch fails.
+\* Static connection parameters (`hostname`, `addresses`, `username`,
+`password`). Required unless the `subscription_url` tag (`0x0E`) is present.
+When `subscription_url` is present, they are OPTIONAL and serve as a fallback
+for the initial connection attempt if the first subscription fetch fails.
 
 The `tls_profile` values are defined by this format and match
 [`VpnTlsProfile`](https://github.com/TrustTunnel/TrustTunnelClient/blob/main/common/include/vpn/utils.h)
@@ -130,13 +133,21 @@ tag is absent, the client uses `chrome`.
 3. Boolean fields that match their default value MAY be omitted to save space.
 4. A parser MUST reject a payload that is missing any required field and does
    not contain a `subscription_url` tag.
-5. Encoders conforming to this document MUST emit `version` = 2.
+5. Encoders conforming to this document MUST emit `version` = 1 when all four
+   static connection parameters (`hostname`, `addresses`, `username`,
+   `password`) are present and non-empty, even if `subscription_url` is also
+   present, so parsers that only support version 1 can import the link and
+   ignore tag `0x0E`. Encoders MUST emit `version` = 2 when any of them is
+   omitted, which is allowed only when `subscription_url` is present (for
+   example, a subscription-only payload).
 6. When tag `0x0E` (`subscription_url`) is present, any other tag MAY be
    omitted. A "subscription-only" payload contains only tags `0x00` and
    `0x0E`; clients importing it must complete a successful subscription fetch
    before they can connect.
 7. A parser MUST reject a `subscription_url` value that does not start with
    `https://`.
+8. A parser that implements tag `0x0E` MUST process it regardless of the
+   payload `version`, and MUST NOT gate subscription handling on the version.
 
 ---
 
@@ -204,6 +215,9 @@ The deep link format carries an explicit version number in tag `0x00`.
 - A client MUST accept deep links that conform to this specification with a
   version equal to or lower than the maximum version it supports (backward
   compatibility).
+- The version states which required-field rules the payload relies on. It
+  does not indicate which optional tags are present, so a parser MUST NOT use
+  it to decide whether to process a tag it implements.
 
 ---
 

@@ -92,3 +92,9 @@ test: test-rust
 
 test-rust:
 	cargo test --workspace
+
+## Test the install script syntax and the version substitution.
+.PHONY: test-install-script
+test-install-script:
+	sh -n scripts/install.sh
+	scripts/prepare_install_script_test.sh
