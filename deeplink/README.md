@@ -73,10 +73,13 @@ The `DeepLinkConfig` struct supports the following fields:
 | `name` | `Option<String>` | No | None | Human-readable server name |
 | `dns_upstreams` | `Vec<String>` | No | `[]` | DNS upstream addresses |
 | `tls_profile` | `Option<TlsProfile>` | No | None | TLS ClientHello fingerprint profile (`chrome` when absent) |
-| `subscription_url` | `Option<String>` | No | None | HTTPS subscription URL (v2) |
+| `subscription_url` | `Option<String>` | No | None | HTTPS subscription URL (tag `0x0E`) |
 
-\* Required unless `subscription_url` is present (format version 2); when it
-is, the static connection parameters are optional fallback.
+\* Required unless `subscription_url` is present; then the static connection
+parameters are optional fallback. When all four static parameters are present
+the encoder emits version 1 even if `subscription_url` is included, so
+version-1 parsers can import the link and ignore tag `0x0E`; otherwise it
+emits version 2.
 
 The reference script `scripts/config_to_deeplink.py` also accepts the
 deprecated client-config alias `default` for `boringssl`.

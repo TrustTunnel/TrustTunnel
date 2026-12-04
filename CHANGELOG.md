@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - [Fix] HTTP/2: the endpoint process no longer aborts with `assertion failed: self.window_size.0 >= sz as i32` (`h2` `flow_control.rs`) when a tunnel stream is dropped while waiting for flow-control capacity. Caused by [hyperium/h2#607](https://github.com/hyperium/h2/issues/607), fixed only in `h2` 0.4; the endpoint now uses `h2` 0.4 and `http` 1.x. See [#140](https://github.com/TrustTunnel/TrustTunnel/issues/140).
+- Deep-links are encoded as format version 1 again unless they omit static connection parameters in favor of `subscription_url`, so clients that only support version 1 can import them.
 
 ### Security
 

@@ -342,8 +342,10 @@ Only the base URL (scheme, host, and path) is overridden; the credentials are
 always embedded from `credentials.toml`.
 
 With `--format deeplink` (the default), the subscription URL is embedded in
-the deep link (deep-link format version 2). Clients that support it keep
-their configuration current by fetching the URL.
+the deep link. Clients that support it keep their configuration current by
+fetching the URL. Because the static connection parameters are still present,
+the link remains deep-link format version 1, and older clients ignore the
+subscription URL and use the static parameters.
 
 To export a minimal link that contains only the subscription URL (no static
 connection parameters), pass `--subscription-only`:
