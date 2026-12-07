@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- [Fix] HTTP/3 responses that allow content, including `Content-Length: 0` error responses, no longer stall without EOF when packet loss occurs near the end of the response. The endpoint queues the final close as an empty DATA frame with FIN and retries until send capacity is available.
+- [Fix] Forwarded responses with status `205 Reset Content` are now sent bodyless with `Content-Length: 0` on HTTP/1.1, HTTP/2 and HTTP/3.
 - [Fix] HTTP/2: the endpoint process no longer aborts with `assertion failed: self.window_size.0 >= sz as i32` (`h2` `flow_control.rs`) when a tunnel stream is dropped while waiting for flow-control capacity. Caused by [hyperium/h2#607](https://github.com/hyperium/h2/issues/607), fixed only in `h2` 0.4; the endpoint now uses `h2` 0.4 and `http` 1.x. See [#140](https://github.com/TrustTunnel/TrustTunnel/issues/140).
 - Deep-links are encoded as format version 1 again unless they omit static connection parameters in favor of `subscription_url`, so clients that only support version 1 can import them.
 
