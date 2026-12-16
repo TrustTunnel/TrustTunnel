@@ -163,6 +163,12 @@ pub struct Settings {
     /// [[client]]
     /// ...
     /// ```
+    ///
+    /// A username or password that is missing, not a string, or empty after
+    /// trim fails startup, as does a repeated username. `max_http2_conns` and
+    /// `max_http3_conns`, when present, must be integers in `0..=u32::MAX`.
+    /// A missing limit keeps the global default. An empty or comment-only
+    /// file fails. A public listen address with no clients still fails.
     #[serde(default)]
     #[serde(skip_serializing)]
     #[serde(rename(deserialize = "credentials_file"))]
@@ -1625,61 +1631,80 @@ where
         )
     })?;
 
-    let clients: Document = content.parse().map_err(|e| {
+    parse_clients(&content).map_err(|e| {
         serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other(&format!(
-                "Couldn't parse file: path={} error={}",
-                path, e
-            )),
-            &"A TOML-formatted file",
+            serde::de::Unexpected::Other(&format!("path={} error={}", path, e)),
+            &"A TOML-formatted array of clients",
         )
-    })?;
+    })
+}
 
-    let res: Vec<Client> = clients
-        .get("client")
-        .and_then(Item::as_array_of_tables)
-        .ok_or(serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other("Not an array of clients"),
-            &"An array of clients",
-        ))?
+fn parse_clients(content: &str) -> Result<Vec<Client>, String> {
+    let document: Document = content
+        .parse()
+        .map_err(|e| format!("Couldn't parse TOML: {}", e))?;
+    // No `client` array means an empty or comment-only file. Startup fails.
+    let client_tables = match document.get("client") {
+        Some(item) => item
+            .as_array_of_tables()
+            .ok_or_else(|| "'client' must be an array of tables".to_string())?,
+        None => return Err("Expected an array of tables named 'client'".to_string()),
+    };
+
+    let mut usernames = HashSet::with_capacity(client_tables.len());
+    client_tables
         .iter()
         .enumerate()
-        .map(|(idx, x)| {
-            let username = demangle_toml_string(x["username"].to_string());
-            let password = demangle_toml_string(x["password"].to_string());
+        .map(|(idx, table)| {
+            let client_number = idx + 1;
+            let username = table
+                .get("username")
+                .and_then(Item::as_str)
+                .ok_or_else(|| format!("Client #{client_number}: username must be a string"))?
+                .trim()
+                .to_owned();
+            let password = table
+                .get("password")
+                .and_then(Item::as_str)
+                .ok_or_else(|| format!("Client #{client_number}: password must be a string"))?
+                .trim()
+                .to_owned();
 
             if username.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "Client #{}: username cannot be empty",
-                    idx + 1
-                )));
+                return Err(format!("Client #{client_number}: username cannot be empty"));
             }
             if password.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "Client #{}: password cannot be empty",
-                    idx + 1
-                )));
+                return Err(format!("Client #{client_number}: password cannot be empty"));
+            }
+            if !usernames.insert(username.clone()) {
+                return Err(format!(
+                    "Client #{client_number}: duplicate username {username:?}"
+                ));
             }
 
-            let max_http2_conns = x
-                .get("max_http2_conns")
-                .and_then(Item::as_integer)
-                .and_then(|v| u32::try_from(v).ok());
-            let max_http3_conns = x
-                .get("max_http3_conns")
-                .and_then(Item::as_integer)
-                .and_then(|v| u32::try_from(v).ok());
+            let parse_limit = |name: &str| -> Result<Option<u32>, String> {
+                let Some(item) = table.get(name) else {
+                    return Ok(None);
+                };
+                let value = item
+                    .as_integer()
+                    .ok_or_else(|| format!("Client #{client_number}: {name} must be an integer"))?;
+                u32::try_from(value).map(Some).map_err(|_| {
+                    format!(
+                        "Client #{client_number}: {name} must be between 0 and {}",
+                        u32::MAX
+                    )
+                })
+            };
 
             Ok(Client {
                 username,
                 password,
-                max_http2_conns,
-                max_http3_conns,
+                max_http2_conns: parse_limit("max_http2_conns")?,
+                max_http3_conns: parse_limit("max_http3_conns")?,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(res)
+        .collect()
 }
 
 fn deserialize_rules<'de, D>(deserializer: D) -> Result<Option<rules::RulesEngine>, D::Error>
@@ -1763,13 +1788,189 @@ where
     Ok(Some(rules::RulesEngine::from_config(rules_config)))
 }
 
-fn demangle_toml_string(x: String) -> String {
-    x.replace('"', "").trim().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings_error(toml: &str) -> String {
+        match toml::from_str::<Settings>(toml) {
+            Ok(_) => panic!("settings were accepted:\n{toml}"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    fn clients_error(content: &str) -> String {
+        match parse_clients(content) {
+            Ok(_) => panic!("credentials were accepted:\n{content}"),
+            Err(err) => err,
+        }
+    }
+
+    fn parsed_clients(content: &str) -> Vec<Client> {
+        match parse_clients(content) {
+            Ok(clients) => clients,
+            Err(err) => panic!("credentials were rejected: {err}\n{content}"),
+        }
+    }
+
+    fn parsed_settings(toml: &str) -> Settings {
+        match toml::from_str::<Settings>(toml) {
+            Ok(settings) => settings,
+            Err(err) => panic!("settings were rejected: {err}\n{toml}"),
+        }
+    }
+
+    #[test]
+    fn credentials_file_rejects_malformed_entries() {
+        let invalid = [
+            ("", "Expected an array of tables"),
+            ("# comments only\n", "Expected an array of tables"),
+            ("clients = []", "Expected an array of tables"),
+            ("client = []", "'client' must be an array of tables"),
+            (
+                "[client]\nusername = 'a'\npassword = 'b'",
+                "'client' must be an array of tables",
+            ),
+            ("[[client]]\npassword = 'b'", "username must be a string"),
+            ("[[client]]\nusername = 'a'", "password must be a string"),
+            (
+                "[[client]]\nusername = 1\npassword = 'b'",
+                "username must be a string",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = 1",
+                "password must be a string",
+            ),
+            (
+                "[[client]]\nusername = ''\npassword = 'b'",
+                "username cannot be empty",
+            ),
+            (
+                "[[client]]\nusername = '   '\npassword = 'b'",
+                "username cannot be empty",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = '   '",
+                "password cannot be empty",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = 'b'\nmax_http2_conns = -1",
+                "max_http2_conns must be between 0 and 4294967295",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = 'b'\nmax_http3_conns = 4294967296",
+                "max_http3_conns must be between 0 and 4294967295",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = 'b'\nmax_http2_conns = 'none'",
+                "max_http2_conns must be an integer",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = 'b'\nmax_http3_conns = 1.5",
+                "max_http3_conns must be an integer",
+            ),
+            (
+                "[[client]]\nusername = 'a'\npassword = 'b'\n\n[[client]]\nusername = 'a'\npassword = 'c'",
+                "Client #2: duplicate username",
+            ),
+            (
+                "[[client]]\nusername = 'alice'\npassword = 'b'\n\n[[client]]\nusername = ' alice '\npassword = 'c'",
+                "duplicate username \"alice\"",
+            ),
+        ];
+
+        for (content, expected) in invalid {
+            let error = clients_error(content);
+            assert!(
+                error.contains(expected),
+                "expected error containing '{expected}', got '{error}' for:\n{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_file_keeps_quotes_and_optional_limits() {
+        let clients = parsed_clients(
+            "[[client]]\nusername = ' alice '\npassword = ' c\"d '\nmax_http2_conns = 0\nmax_http3_conns = 4294967295\nnote = 'ignored'\n\n[[client]]\nusername = \"bob\"\npassword = \"a\\\"b\"\n",
+        );
+
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].username, "alice");
+        assert_eq!(clients[0].password, "c\"d");
+        assert_eq!(clients[0].max_http2_conns, Some(0));
+        assert_eq!(clients[0].max_http3_conns, Some(u32::MAX));
+        assert_eq!(clients[1].username, "bob");
+        assert_eq!(clients[1].password, "a\"b");
+        assert_eq!(clients[1].max_http2_conns, None);
+        assert_eq!(clients[1].max_http3_conns, None);
+    }
+
+    #[test]
+    fn empty_credentials_file_still_fails_to_load() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "# comments only\n").unwrap();
+        let error = settings_error(&format!(
+            "credentials_file = \"{}\"\n[listen_protocols.http2]\n",
+            file.path().display()
+        ));
+        assert!(
+            error.contains("Expected an array of tables"),
+            "empty credentials file was accepted: {error}"
+        );
+
+        let missing = std::env::temp_dir().join(format!(
+            "tt-missing-credentials-{}-absent.toml",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+        let missing_error = settings_error(&format!(
+            "credentials_file = \"{}\"\n[listen_protocols.http2]\n",
+            missing.display()
+        ));
+        assert!(
+            missing_error.contains("path="),
+            "missing credentials file was accepted: {missing_error}"
+        );
+    }
+
+    #[test]
+    fn public_listener_without_credentials_still_fails() {
+        let settings = parsed_settings("[listen_protocols.http2]\n");
+        assert!(settings.clients.is_empty());
+        assert!(matches!(
+            settings.validate(),
+            Err(ValidationError::NoCredentialsOnPublicAddress)
+        ));
+    }
+
+    #[test]
+    fn loopback_without_credentials_still_starts() {
+        let settings =
+            parsed_settings("listen_address = \"127.0.0.1:443\"\n[listen_protocols.http2]\n");
+        assert!(settings.clients.is_empty());
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn configured_credentials_file_loads_a_client() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[[client]]\nusername = \"alice\"\npassword = \"secret\"\nmax_http2_conns = 2\n",
+        )
+        .unwrap();
+        let settings = parsed_settings(&format!(
+            "credentials_file = \"{}\"\nlisten_address = \"192.0.2.1:443\"\n[listen_protocols.http2]\n",
+            file.path().display()
+        ));
+
+        assert_eq!(settings.clients.len(), 1);
+        assert_eq!(settings.clients[0].username, "alice");
+        assert_eq!(settings.clients[0].password, "secret");
+        assert_eq!(settings.clients[0].max_http2_conns, Some(2));
+        assert_eq!(settings.clients[0].max_http3_conns, None);
+        assert!(settings.validate().is_ok());
+    }
 
     #[test]
     fn default_auth_failure_status_code_is_407() {
