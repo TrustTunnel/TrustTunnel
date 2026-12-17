@@ -192,7 +192,9 @@ pub struct Settings {
     /// The metrics gathering request handler settings
     pub(crate) metrics: Option<MetricsSettings>,
     /// Path to the rules file for connection filtering.
-    /// If not specified or file doesn't exist, all connections are allowed by default.
+    /// If not specified, all connections are allowed by default.
+    /// If specified, the file must exist and contain valid rules, otherwise
+    /// settings loading fails.
     #[serde(default)]
     #[serde(skip_serializing)]
     #[serde(rename(deserialize = "rules_file"))]
@@ -548,6 +550,13 @@ pub struct MetricsSettingsBuilder {
 impl Settings {
     pub fn builder() -> SettingsBuilder {
         SettingsBuilder::new()
+    }
+
+    /// Set the engine for connection filtering.
+    pub fn with_rules_engine(mut self, rules_engine: rules::RulesEngine) -> Self {
+        self.rules_engine = Some(rules_engine);
+        self.built = false;
+        self
     }
 
     pub(crate) fn is_built(&self) -> bool {
@@ -1686,79 +1695,23 @@ fn deserialize_rules<'de, D>(deserializer: D) -> Result<Option<rules::RulesEngin
 where
     D: serde::de::Deserializer<'de>,
 {
-    let path = match deserialize_file_path(deserializer) {
-        Ok(path) => path,
-        Err(_) => {
-            // No rules file specified, default to allow all
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
+    let path = deserialize_file_path(deserializer)?;
 
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => {
-            // Log warning but don't fail - default to allow all
-            eprintln!(
-                "Warning: Could not read rules file '{}': {}. Defaulting to allow all connections.",
-                path, e
-            );
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e))
+    })?;
 
-    let rules_doc: Document = match content.parse() {
-        Ok(doc) => doc,
-        Err(e) => {
-            eprintln!("Warning: Could not parse rules file '{}': {}. Defaulting to allow all connections.", path, e);
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
+    let rules_config: rules::RulesConfig = toml_edit::de::from_str(&content).map_err(|e| {
+        serde::de::Error::custom(format!(
+            "Couldn't parse rules file '{}': {}",
+            path,
+            e.message()
+        ))
+    })?;
 
-    let rules_config = match rules_doc.get("rule").and_then(Item::as_array_of_tables) {
-        Some(rules_array) => {
-            let rules: Vec<rules::Rule> = rules_array
-                .iter()
-                .filter_map(|rule_table| {
-                    let cidr = rule_table
-                        .get("cidr")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
-
-                    let client_random_prefix = rule_table
-                        .get("client_random_prefix")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
-
-                    let client_random_auth_key = rule_table
-                        .get("client_random_auth_key")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
-
-                    let action = rule_table
-                        .get("action")
-                        .and_then(Item::as_str)
-                        .and_then(|s| match s {
-                            "allow" => Some(rules::RuleAction::Allow),
-                            "deny" => Some(rules::RuleAction::Deny),
-                            _ => None,
-                        })?;
-
-                    Some(rules::Rule {
-                        cidr,
-                        client_random_prefix,
-                        client_random_auth_key,
-                        action,
-                    })
-                })
-                .collect();
-
-            rules::RulesConfig { rule: rules }
-        }
-        None => {
-            // No rules array found, create empty config
-            rules::RulesConfig { rule: vec![] }
-        }
-    };
+    rules_config
+        .validate()
+        .map_err(|e| serde::de::Error::custom(format!("Invalid rules file '{}': {}", path, e)))?;
 
     Ok(Some(rules::RulesEngine::from_config(rules_config)))
 }
@@ -1770,6 +1723,19 @@ fn demangle_toml_string(x: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_rules_engine_requires_settings_validation() {
+        let settings = Settings::builder()
+            .listen_address((Ipv4Addr::LOCALHOST, 8443))
+            .unwrap()
+            .listen_protocols(Settings::default().listen_protocols)
+            .build()
+            .unwrap();
+        assert!(settings.is_built());
+        let settings = settings.with_rules_engine(rules::RulesEngine::default_allow());
+        assert!(!settings.is_built());
+    }
 
     #[test]
     fn default_auth_failure_status_code_is_407() {
@@ -1957,5 +1923,216 @@ mod tests {
             settings.validate().unwrap_err(),
             ValidationError::Subscription(_)
         ));
+    }
+
+    fn parse_settings_with_rules(rules_path: &Path) -> Result<Settings, String> {
+        let escaped = rules_path.to_string_lossy().replace('\\', "\\\\");
+        toml::from_str::<Settings>(&format!(
+            "listen_address = \"127.0.0.1:8443\"\nrules_file = \"{}\"\n[listen_protocols]\n",
+            escaped
+        ))
+        .map_err(|e| e.to_string())
+    }
+
+    fn parse_settings_rules_error(rules_path: &Path) -> String {
+        match parse_settings_with_rules(rules_path) {
+            Ok(_) => panic!("expected rules file error"),
+            Err(e) => e,
+        }
+    }
+
+    fn write_rules_file(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.toml");
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn rules_file_absent_disables_filtering() {
+        let settings: Settings =
+            toml::from_str("listen_address = \"127.0.0.1:8443\"\n[listen_protocols]\n").unwrap();
+        assert!(settings.get_rules_engine().is_none());
+    }
+
+    #[test]
+    fn rules_file_valid_loads_all_rules() {
+        let (_dir, path) = write_rules_file(
+            r#"
+[[rule]]
+cidr = "10.0.0.0/8"
+action = "deny"
+
+[[rule]]
+client_random_prefix = "aabbcc/ff00ff"
+action = "allow"
+
+[[rule]]
+client_random_auth_key = "00112233445566778899aabbccddeeff"
+action = "allow"
+
+[[rule]]
+client_random_prefix = "aabb"
+client_random_auth_key = "00112233445566778899aabbccddeeff"
+action = "deny"
+
+[[rule]]
+action = "deny"
+"#,
+        );
+
+        let settings = parse_settings_with_rules(&path).unwrap();
+        let engine = settings.get_rules_engine().as_ref().unwrap();
+        let rules = &engine.config().rule;
+        assert_eq!(rules.len(), 5);
+        assert_eq!(rules[0].action, rules::RuleAction::Deny);
+        assert_eq!(rules[1].action, rules::RuleAction::Allow);
+        assert_eq!(rules[3].action, rules::RuleAction::Deny);
+        assert_eq!(rules[4].action, rules::RuleAction::Deny);
+    }
+
+    #[test]
+    fn rules_file_comments_only_is_valid_and_allows_by_default() {
+        let (_dir, path) = write_rules_file(
+            "# Rules configuration for VPN endpoint connection filtering\n\
+             # Rules are evaluated in order.\n",
+        );
+
+        let settings = parse_settings_with_rules(&path).unwrap();
+        let engine = settings.get_rules_engine().as_ref().unwrap();
+        assert!(engine.config().rule.is_empty());
+        assert_eq!(
+            engine.evaluate(
+                &std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                None,
+                Some("example.com")
+            ),
+            rules::RuleEvaluation::Allow
+        );
+    }
+
+    #[test]
+    fn rules_file_missing_fails_deserialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.toml");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("missing.toml"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_directory_fails_deserialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = parse_settings_rules_error(dir.path());
+        assert!(err.contains("rules"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_empty_path_fails_deserialization() {
+        let settings = toml::from_str::<Settings>(
+            "listen_address = \"127.0.0.1:8443\"\nrules_file = \"\"\n[listen_protocols]\n",
+        );
+        assert!(settings.is_err());
+    }
+
+    #[test]
+    fn rules_file_wrong_type_fails_deserialization() {
+        let settings = toml::from_str::<Settings>(
+            "listen_address = \"127.0.0.1:8443\"\nrules_file = 123\n[listen_protocols]\n",
+        );
+        assert!(settings.is_err());
+    }
+
+    #[test]
+    fn rules_file_invalid_utf8_fails_deserialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.toml");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Couldn't read rules file"), "error={err}");
+        assert!(err.contains("rules.toml"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_malformed_toml_fails_deserialization() {
+        let (_dir, path) = write_rules_file("[[rule]\naction = \"deny\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Couldn't parse rules file"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_unknown_action_fails_deserialization() {
+        let (_dir, path) = write_rules_file("[[rule]]\naction = \"alow\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Couldn't parse rules file"), "error={err}");
+        assert!(err.contains("unknown variant"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_missing_action_fails_deserialization() {
+        let (_dir, path) = write_rules_file("[[rule]]\ncidr = \"10.0.0.0/8\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("missing field `action`"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_unknown_fields_fail_deserialization() {
+        let (_dir, path) =
+            write_rules_file("[[rule]]\ncidrr = \"10.0.0.0/8\"\naction = \"allow\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("unknown field"), "error={err}");
+
+        let (_dir, path) = write_rules_file("unexpected = true\n[[rule]]\naction = \"deny\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("unknown field"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_invalid_cidr_fails_deserialization() {
+        let (_dir, path) = write_rules_file("[[rule]]\ncidr = \"not-a-cidr\"\naction = \"deny\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Invalid rules file"), "error={err}");
+        assert!(err.contains("rule #1"), "error={err}");
+        assert!(err.contains("cidr"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_invalid_prefix_fails_deserialization() {
+        let (_dir, path) =
+            write_rules_file("[[rule]]\nclient_random_prefix = \"zz\"\naction = \"deny\"\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Invalid rules file"), "error={err}");
+        assert!(err.contains("client_random_prefix"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_prefix_longer_than_client_random_fails_deserialization() {
+        let too_long = "aa".repeat(33);
+        let (_dir, path) = write_rules_file(&format!(
+            "[[rule]]\nclient_random_prefix = \"{too_long}\"\naction = \"deny\"\n"
+        ));
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Invalid rules file"), "error={err}");
+        assert!(err.contains("at most 32 bytes"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_invalid_auth_key_fails_without_leaking_it() {
+        let secret = "nothexsecret";
+        let (_dir, path) = write_rules_file(&format!(
+            "[[rule]]\nclient_random_auth_key = \"{secret}\"\naction = \"deny\"\n"
+        ));
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("client_random_auth_key"), "error={err}");
+        assert!(!err.contains(secret), "error leaked auth key: {err}");
+    }
+
+    #[test]
+    fn rules_file_rejects_entire_file_when_a_later_rule_is_invalid() {
+        let (_dir, path) = write_rules_file(
+            "[[rule]]\ncidr = \"10.0.0.0/8\"\naction = \"deny\"\n\
+             [[rule]]\ncidr = \"bad\"\naction = \"deny\"\n",
+        );
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("rule #2"), "error={err}");
     }
 }

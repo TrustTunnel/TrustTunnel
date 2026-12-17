@@ -13,6 +13,7 @@ pub enum RuleAction {
 
 /// Individual filter rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     /// CIDR range to match against client IP
     #[serde(default)]
@@ -37,10 +38,22 @@ pub struct Rule {
 
 /// Rules configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RulesConfig {
     /// List of filter rules
     #[serde(default)]
     pub rule: Vec<Rule>,
+}
+
+impl RulesConfig {
+    /// Validate all rules so that configuration mistakes fail closed.
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, rule) in self.rule.iter().enumerate() {
+            rule.validate()
+                .map_err(|e| format!("rule #{}: {}", index + 1, e))?;
+        }
+        Ok(())
+    }
 }
 
 /// Rule evaluation engine
@@ -67,6 +80,39 @@ impl KeyType for Aes128KeyLen {
 /// Check if a string is valid even-length hex.
 pub fn is_valid_hex(s: &str) -> bool {
     !s.is_empty() && s.len().is_multiple_of(2) && hex::decode(s).is_ok()
+}
+
+/// Validate a `client_random_prefix` value in `prefix` or `prefix/mask` hex format.
+pub fn validate_client_random_prefix(value: &str) -> Result<(), String> {
+    let mut parts = value.split('/');
+    let prefix = parts.next().unwrap_or_default();
+    if !is_valid_hex(prefix) {
+        return Err(format!(
+            "invalid client_random_prefix '{}': prefix must be a non-empty even-length hex string",
+            value
+        ));
+    }
+    if prefix.len() / 2 > 32 {
+        return Err(format!(
+            "invalid client_random_prefix '{}': prefix must be at most 32 bytes",
+            value
+        ));
+    }
+    if let Some(mask) = parts.next() {
+        if !is_valid_hex(mask) || parts.next().is_some() {
+            return Err(format!(
+                "invalid client_random_prefix '{}': mask must be a non-empty even-length hex string",
+                value
+            ));
+        }
+        if mask.len() / 2 > 32 {
+            return Err(format!(
+                "invalid client_random_prefix '{}': mask must be at most 32 bytes",
+                value
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate a 32-byte `client_random` against `sni` using an auth-key-derived key.
@@ -127,6 +173,28 @@ pub fn validate_client_random_auth_key(auth_key: &[u8], client_random: &[u8], sn
 }
 
 impl Rule {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(cidr) = &self.cidr {
+            if cidr.parse::<IpNet>().is_err() {
+                return Err(format!("invalid cidr '{}'", cidr));
+            }
+        }
+
+        if let Some(prefix) = &self.client_random_prefix {
+            validate_client_random_prefix(prefix)?;
+        }
+
+        if let Some(auth_key) = &self.client_random_auth_key {
+            if !is_valid_hex(auth_key) {
+                return Err(
+                    "client_random_auth_key must be a non-empty even-length hex string".to_string(),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     /// Check if this rule matches the given connection parameters
     pub fn matches(
         &self,
@@ -681,5 +749,143 @@ mod tests {
             engine.evaluate(&ip, Some(&client_random), Some("")),
             RuleEvaluation::Deny
         );
+    }
+
+    #[test]
+    fn test_validate_accepts_valid_rules() {
+        let config = RulesConfig {
+            rule: vec![
+                Rule {
+                    cidr: Some("192.168.1.0/24".to_string()),
+                    client_random_prefix: None,
+                    client_random_auth_key: None,
+                    action: RuleAction::Deny,
+                },
+                Rule {
+                    cidr: None,
+                    client_random_prefix: Some("aabbcc".to_string()),
+                    client_random_auth_key: None,
+                    action: RuleAction::Allow,
+                },
+                Rule {
+                    cidr: Some("10.0.0.0/8".to_string()),
+                    client_random_prefix: Some("a0b0/f0f0".to_string()),
+                    client_random_auth_key: None,
+                    action: RuleAction::Allow,
+                },
+                Rule {
+                    cidr: None,
+                    client_random_prefix: None,
+                    client_random_auth_key: Some("00112233445566778899aabbccddeeff".to_string()),
+                    action: RuleAction::Allow,
+                },
+                Rule {
+                    cidr: None,
+                    client_random_prefix: Some("aabb".to_string()),
+                    client_random_auth_key: Some("00112233445566778899aabbccddeeff".to_string()),
+                    action: RuleAction::Deny,
+                },
+                Rule {
+                    cidr: None,
+                    client_random_prefix: None,
+                    client_random_auth_key: None,
+                    action: RuleAction::Deny,
+                },
+            ],
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_cidr() {
+        let config = RulesConfig {
+            rule: vec![Rule {
+                cidr: Some("not-a-cidr".to_string()),
+                client_random_prefix: None,
+                client_random_auth_key: None,
+                action: RuleAction::Deny,
+            }],
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("rule #1"));
+        assert!(err.contains("cidr"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_client_random_prefix() {
+        let too_long_prefix = "aa".repeat(33);
+        let too_long_mask = format!("aabb/{}", "ff".repeat(33));
+        for value in [
+            "",
+            "zz",
+            "abc",
+            "aabb/",
+            "aabb/zz",
+            "aabb/abc",
+            "aa/bb/cc",
+            too_long_prefix.as_str(),
+            too_long_mask.as_str(),
+        ] {
+            let config = RulesConfig {
+                rule: vec![Rule {
+                    cidr: None,
+                    client_random_prefix: Some(value.to_string()),
+                    client_random_auth_key: None,
+                    action: RuleAction::Deny,
+                }],
+            };
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.contains("client_random_prefix"),
+                "value={value:?} error={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_accepts_32_byte_client_random_prefix() {
+        let max_prefix = "aa".repeat(32);
+        let max_mask = format!("{}/{}", "aa".repeat(32), "ff".repeat(32));
+        for value in [max_prefix.as_str(), max_mask.as_str()] {
+            let config = RulesConfig {
+                rule: vec![Rule {
+                    cidr: None,
+                    client_random_prefix: Some(value.to_string()),
+                    client_random_auth_key: None,
+                    action: RuleAction::Allow,
+                }],
+            };
+            assert!(config.validate().is_ok(), "value={value:?}");
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_auth_key_without_leaking_it() {
+        let secret = "nothexsecret";
+        let config = RulesConfig {
+            rule: vec![Rule {
+                cidr: None,
+                client_random_prefix: None,
+                client_random_auth_key: Some(secret.to_string()),
+                action: RuleAction::Deny,
+            }],
+        };
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("client_random_auth_key"));
+        assert!(!err.contains(secret));
+    }
+
+    #[test]
+    fn test_rules_config_rejects_unknown_fields() {
+        let err =
+            toml_edit::de::from_str::<RulesConfig>("unknown = 1\n[[rule]]\naction = \"deny\"\n")
+                .unwrap_err();
+        assert!(err.message().contains("unknown field"));
+
+        let err = toml_edit::de::from_str::<RulesConfig>(
+            "[[rule]]\ncidrr = \"10.0.0.0/8\"\naction = \"deny\"\n",
+        )
+        .unwrap_err();
+        assert!(err.message().contains("unknown field"));
     }
 }

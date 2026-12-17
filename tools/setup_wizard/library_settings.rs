@@ -191,12 +191,13 @@ fn generate_rules_toml_content(rules_config: &trusttunnel::rules::RulesConfig) -
         "# Rules are evaluated in order, and the first matching rule's action is applied.\n",
     );
     content.push_str("# If no rules match, the connection is allowed by default.\n");
+    content.push_str("# The endpoint will not start if this file is invalid or unreadable.\n");
     content.push_str("#\n");
     content.push_str("# Each rule can specify:\n");
     content.push_str("# - cidr: IP address range in CIDR notation\n");
     content.push_str("# - client_random_prefix: Hex-encoded prefix of TLS client random data\n");
     content.push_str(
-        "#   Can optionally include a mask in format \"prefix[/mask]\" for bitwise matching\n",
+        "#   Can optionally include a mask in format \"prefix[/mask]\" (max 32 bytes) for bitwise matching\n",
     );
     content.push_str(
         "# - client_random_auth_key: Hex-encoded auth key, 16 bytes (32 hex chars) or longer\n",

@@ -41,6 +41,8 @@ credentials_file = "{}"
 # action = "deny"
 #
 # If no rules in this file, all connections are allowed by default.
+# If rules_file is set, the file must exist and contain valid rules or the
+# endpoint will fail to start.
 # ```
 rules_file = "{}"
 

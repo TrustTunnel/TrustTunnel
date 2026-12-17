@@ -1,4 +1,5 @@
 use log::{debug, error, info, warn, LevelFilter};
+use std::io::{Read, Seek, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -10,6 +11,7 @@ use trusttunnel::authentication::Authenticator;
 use trusttunnel::client_config;
 use trusttunnel::client_random_prefix::{self, GeneratorParams};
 use trusttunnel::core::Core;
+use trusttunnel::rules::RulesEngine;
 use trusttunnel::settings::Settings;
 use trusttunnel::shutdown::Shutdown;
 use trusttunnel::{log_utils, settings};
@@ -286,10 +288,27 @@ fn main() {
     increase_fd_limit();
 
     let settings_path = args.get_one::<String>(SETTINGS_PARAM_NAME).unwrap();
-    let settings_contents =
-        std::fs::read_to_string(settings_path).expect("Couldn't read the settings file");
-    let settings: Settings =
-        toml::from_str(&settings_contents).expect("Couldn't parse the settings file");
+    let settings_contents = std::fs::read_to_string(settings_path).unwrap_or_else(|e| {
+        eprintln!(
+            "Error: couldn't read settings file '{}': {}",
+            settings_path, e
+        );
+        std::process::exit(1);
+    });
+
+    let generate_prefix = args.get_flag(GENERATE_CLIENT_RANDOM_PREFIX_PARAM_NAME);
+    let (settings, rules_file) = parse_settings(
+        &settings_contents,
+        Path::new(settings_path),
+        generate_prefix,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!(
+            "Error: couldn't parse settings file '{}': {}",
+            settings_path, e
+        );
+        std::process::exit(1);
+    });
 
     if settings.get_clients().is_empty() && settings.get_listen_address().ip().is_loopback() {
         warn!(
@@ -359,9 +378,7 @@ fn main() {
             }
         }
 
-        let generated_client_random_prefix = if args
-            .get_flag(GENERATE_CLIENT_RANDOM_PREFIX_PARAM_NAME)
-        {
+        let generated_client_random_prefix = if generate_prefix {
             let generated =
                 if let Some(mask_hex) = args.get_one::<String>(PREFIX_MASK_PARAM_NAME) {
                     let mask = hex::decode(mask_hex).unwrap_or_else(|_| {
@@ -381,36 +398,13 @@ fn main() {
                     std::process::exit(1);
                 });
 
-            let generated_prefix = generated.to_masked_hex_string();
-            let rules_path = extract_rules_file_path(&settings_contents, settings_path).unwrap_or_else(|| {
-                eprintln!(
-                    "Error: rules_file must be configured in settings to generate client_random_prefix"
-                );
-                std::process::exit(1);
-            });
-
-            append_allow_rule(&rules_path, &generated_prefix).unwrap_or_else(|err| {
-                eprintln!(
-                    "Error: failed to append generated client_random_prefix to '{}': {}",
-                    rules_path.display(),
-                    err
-                );
-                std::process::exit(1);
-            });
-
-            eprintln!(
-                "Added allow rule to '{}': {}",
-                rules_path.display(),
-                generated_prefix
-            );
-
-            Some(generated_prefix)
+            Some(generated.to_masked_hex_string())
         } else {
             None
         };
 
         let is_generated = generated_client_random_prefix.is_some();
-        let client_random_prefix = generated_client_random_prefix.or_else(|| {
+        let client_random_prefix = generated_client_random_prefix.clone().or_else(|| {
             args.get_one::<String>(CLIENT_RANDOM_PREFIX_PARAM_NAME)
                 .cloned()
         });
@@ -659,10 +653,8 @@ fn main() {
             }
         }
 
-        match format {
-            "toml" => {
-                println!("{}", client_config.compose_toml());
-            }
+        let output = match format {
+            "toml" => client_config.compose_toml(),
             "deeplink" => {
                 let deeplink = if subscription_only {
                     client_config.compose_deeplink_subscription_only()
@@ -670,13 +662,10 @@ fn main() {
                     client_config.compose_deeplink()
                 };
                 match deeplink {
-                    Ok(deep_link) => {
-                        println!("{deep_link}");
-                        println!(
-                            "\nTo connect on mobile, you can scan QR code on the page: {TRUSTTUNNEL_QR_URL}#tt={}",
-                            deep_link.strip_prefix("tt://?").unwrap()
-                        );
-                    }
+                    Ok(deep_link) => format!(
+                        "{deep_link}\n\nTo connect on mobile, you can scan QR code on the page: {TRUSTTUNNEL_QR_URL}#tt={}",
+                        deep_link.strip_prefix("tt://?").unwrap()
+                    ),
                     Err(e) => {
                         eprintln!("Error generating deep-link: {}", e);
                         std::process::exit(1);
@@ -690,8 +679,31 @@ fn main() {
                 );
                 std::process::exit(1);
             }
+        };
+
+        if let Some(prefix) = generated_client_random_prefix {
+            let rules_file = rules_file.unwrap_or_else(|| {
+                eprintln!(
+                    "Error: rules_file must be configured in settings to generate client_random_prefix"
+                );
+                std::process::exit(1);
+            });
+            append_allow_rule(&rules_file, &prefix).unwrap_or_else(|err| {
+                eprintln!(
+                    "Error: failed to append generated client_random_prefix to '{}': {}",
+                    rules_file.path.display(),
+                    err
+                );
+                std::process::exit(1);
+            });
+            eprintln!(
+                "Added allow rule to '{}': {}",
+                rules_file.path.display(),
+                prefix
+            );
         }
 
+        println!("{output}");
         return;
     }
 
@@ -840,10 +852,33 @@ fn domain_matches_tls_hosts(domain: &str, tls_hosts_settings: &settings::TlsHost
         .any(|h| h.hostname == domain || h.allowed_sni.iter().any(|s| s == domain))
 }
 
-fn append_allow_rule(rules_path: &Path, client_random_prefix: &str) -> std::io::Result<()> {
-    let content = std::fs::read_to_string(rules_path).unwrap_or_default();
+struct RulesFile {
+    path: PathBuf,
+    create: bool,
+}
+
+fn append_allow_rule(rules_file: &RulesFile, client_random_prefix: &str) -> std::io::Result<()> {
+    let mut existing = if rules_file.create {
+        None
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&rules_file.path)?;
+        file.lock()?;
+        Some(file)
+    };
+    let mut content = String::new();
+    if let Some(file) = &mut existing {
+        file.read_to_string(&mut content)?;
+    }
     let mut doc: Document = content
         .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let config: trusttunnel::rules::RulesConfig = toml_edit::de::from_document(doc.clone())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.message()))?;
+    config
+        .validate()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let mut new_rule = Table::new();
@@ -855,35 +890,73 @@ fn append_allow_rule(rules_path: &Path, client_random_prefix: &str) -> std::io::
 
     let rules = doc
         .entry("rule")
-        .or_insert(Item::ArrayOfTables(Default::default()))
-        .as_array_of_tables_mut()
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid rules format")
-        })?;
-
-    let tail: Vec<Table> = rules.iter().cloned().collect();
-    rules.clear();
-    rules.push(new_rule);
-    for table in tail {
-        rules.push(table);
+        .or_insert(Item::ArrayOfTables(Default::default()));
+    if let Some(tables) = rules.as_array_of_tables_mut() {
+        let mut updated = toml_edit::ArrayOfTables::new();
+        updated.push(new_rule);
+        updated.extend(tables.iter().cloned());
+        *tables = updated;
+    } else if let Some(array) = rules.as_array_mut() {
+        array.insert(0, new_rule.into_inline_table());
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid rules format",
+        ));
     }
 
-    std::fs::write(rules_path, doc.to_string())
+    let updated = doc.to_string();
+    if let Some(mut file) = existing {
+        file.rewind()?;
+        file.write_all(updated.as_bytes())?;
+        file.set_len(updated.len() as u64)?;
+    } else {
+        let dir = rules_file
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let mut staged = builder.tempfile_in(dir)?;
+        staged.write_all(updated.as_bytes())?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(&rules_file.path)?;
+    }
+    Ok(())
 }
 
-fn extract_rules_file_path(settings_contents: &str, settings_path: &str) -> Option<PathBuf> {
-    let value = settings_contents.parse::<toml::Value>().ok()?;
-    let rules_file = value.get("rules_file")?.as_str()?;
-    let path = Path::new(rules_file);
-
-    if path.is_absolute() {
-        return Some(path.to_path_buf());
+fn parse_settings(
+    contents: &str,
+    settings_path: &Path,
+    generate_prefix: bool,
+) -> Result<(Settings, Option<RulesFile>), toml_edit::de::Error> {
+    let mut doc: Document = contents.parse()?;
+    let rules_file = doc
+        .get("rules_file")
+        .and_then(Item::as_str)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            let path = settings_path.parent().unwrap_or(Path::new(".")).join(path);
+            let create = generate_prefix && matches!(path.try_exists(), Ok(false));
+            RulesFile { path, create }
+        });
+    if let Some(file) = &rules_file {
+        if file.create {
+            doc.remove("rules_file");
+            let settings: Settings = toml_edit::de::from_str(&doc.to_string())?;
+            return Ok((
+                settings.with_rules_engine(RulesEngine::default_allow()),
+                rules_file,
+            ));
+        }
+        doc["rules_file"] = toml_edit::value(file.path.to_string_lossy().into_owned());
     }
-
-    let settings_dir = Path::new(settings_path)
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    Some(settings_dir.join(path))
+    Ok((toml_edit::de::from_str(&doc.to_string())?, rules_file))
 }
 
 /// Select the `addresses` list for the exported client config: explicit
@@ -1125,111 +1198,120 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_extract_rules_file_path_resolves_relative_to_settings_file() {
-        let settings_dir = std::env::temp_dir().join("trusttunnel_settings_dir_relative");
-        std::fs::create_dir_all(&settings_dir).unwrap();
-        let settings_path = settings_dir.join("vpn.toml");
-        let settings_contents = r#"rules_file = "rules.toml""#;
-
-        let rules_path =
-            extract_rules_file_path(settings_contents, settings_path.to_str().unwrap()).unwrap();
-
-        assert_eq!(rules_path, settings_dir.join("rules.toml"));
-    }
+    const SETTINGS_WITH_RULES: &str =
+        "listen_address = \"127.0.0.1:443\"\nrules_file = \"rules.toml\"\n[listen_protocols]\n";
 
     #[test]
-    fn test_extract_rules_file_path_keeps_absolute_path() {
-        let absolute_rules = std::env::temp_dir().join("trusttunnel_absolute_rules.toml");
-        let settings_path = std::env::temp_dir().join("trusttunnel_settings.toml");
-        let settings_contents = format!("rules_file = \"{}\"", absolute_rules.display());
-
-        let rules_path =
-            extract_rules_file_path(&settings_contents, settings_path.to_str().unwrap()).unwrap();
-
-        assert_eq!(rules_path, absolute_rules);
-    }
-
-    #[test]
-    fn test_extract_rules_file_path_returns_none_without_rules_file() {
-        assert!(
-            extract_rules_file_path("listen_address = \"127.0.0.1:443\"", "vpn.toml").is_none()
-        );
-    }
-
-    #[test]
-    fn test_append_allow_rule_creates_new_rule() {
-        let rules_path = std::env::temp_dir().join("trusttunnel_append_allow_rule_create.toml");
-        let _ = std::fs::remove_file(&rules_path);
-
-        append_allow_rule(&rules_path, "abcd/fff0").unwrap();
-
-        let contents = std::fs::read_to_string(&rules_path).unwrap();
-        assert!(contents.contains("[[rule]]"));
-        assert!(contents.contains("client_random_prefix = \"abcd/fff0\""));
-        assert!(contents.contains("action = \"allow\""));
-
-        let _ = std::fs::remove_file(&rules_path);
-    }
-
-    #[test]
-    fn test_append_allow_rule_appends_after_existing_allow() {
-        let rules_path = std::env::temp_dir().join("trusttunnel_append_allow_rule_append.toml");
-        std::fs::write(
-            &rules_path,
-            "[[rule]]\ncidr = \"10.0.0.0/8\"\naction = \"allow\"\n",
-        )
-        .unwrap();
-
-        append_allow_rule(&rules_path, "1234/ff00").unwrap();
-
-        let contents = std::fs::read_to_string(&rules_path).unwrap();
-        assert!(contents.contains("cidr = \"10.0.0.0/8\""));
-        assert!(contents.contains("client_random_prefix = \"1234/ff00\""));
-
-        let _ = std::fs::remove_file(&rules_path);
-    }
-
-    #[test]
-    fn test_append_allow_rule_inserts_before_catchall_deny() {
-        let rules_path =
-            std::env::temp_dir().join("trusttunnel_append_allow_rule_before_catchall.toml");
+    fn parse_settings_loads_rules_from_settings_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules_path = dir.path().join("rules.toml");
         std::fs::write(&rules_path, "[[rule]]\naction = \"deny\"\n").unwrap();
 
-        append_allow_rule(&rules_path, "abcd/fff0").unwrap();
+        let (settings, file) =
+            parse_settings(SETTINGS_WITH_RULES, &dir.path().join("vpn.toml"), false).unwrap();
 
-        let contents = std::fs::read_to_string(&rules_path).unwrap();
-        let allow_pos = contents.find("client_random_prefix").unwrap();
-        let deny_pos = contents.find("action = \"deny\"").unwrap();
-        assert!(
-            allow_pos < deny_pos,
-            "allow rule should appear before catch-all deny"
+        assert_eq!(file.unwrap().path, rules_path);
+        assert_eq!(
+            settings.get_rules_engine().as_ref().unwrap().config().rule[0].action,
+            trusttunnel::rules::RuleAction::Deny
         );
-
-        let _ = std::fs::remove_file(&rules_path);
     }
 
     #[test]
-    fn test_append_allow_rule_inserts_before_specific_deny() {
-        let rules_path =
-            std::env::temp_dir().join("trusttunnel_append_allow_rule_specific_deny.toml");
+    fn parse_settings_only_allows_missing_file_for_prefix_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("vpn.toml");
+        let rules_path = dir.path().join("rules.toml");
+
+        assert!(parse_settings(SETTINGS_WITH_RULES, &settings_path, false).is_err());
+        let (settings, file) = parse_settings(SETTINGS_WITH_RULES, &settings_path, true).unwrap();
+        assert!(file.unwrap().create);
+        assert!(settings
+            .get_rules_engine()
+            .as_ref()
+            .unwrap()
+            .config()
+            .rule
+            .is_empty());
+        assert!(!rules_path.exists());
+    }
+
+    #[test]
+    fn parse_settings_rejects_bad_rules_even_during_prefix_generation() {
+        let dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            &rules_path,
-            "[[rule]]\ncidr = \"192.168.0.0/16\"\naction = \"deny\"\n",
+            dir.path().join("rules.toml"),
+            "[[rule]]\naction = \"dnye\"\n",
         )
         .unwrap();
+        assert!(parse_settings(SETTINGS_WITH_RULES, &dir.path().join("vpn.toml"), true).is_err());
+    }
 
-        append_allow_rule(&rules_path, "abcd/fff0").unwrap();
+    #[test]
+    fn append_allow_rule_creates_new_rule_without_replacing_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RulesFile {
+            path: dir.path().join("rules.toml"),
+            create: true,
+        };
+        append_allow_rule(&file, "abcd/fff0").unwrap();
 
-        let contents = std::fs::read_to_string(&rules_path).unwrap();
-        let allow_pos = contents.find("client_random_prefix").unwrap();
-        let deny_pos = contents.find("action = \"deny\"").unwrap();
-        assert!(
-            allow_pos < deny_pos,
-            "allow rule should appear before any existing rule"
-        );
+        let expected = "[[rule]]\nclient_random_prefix = \"abcd/fff0\"\naction = \"allow\"\n";
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), expected);
+        let err = append_allow_rule(&file, "beef/fff0").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), expected);
+    }
 
-        let _ = std::fs::remove_file(&rules_path);
+    #[test]
+    fn append_allow_rule_preserves_rules_and_puts_the_generated_rule_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RulesFile {
+            path: dir.path().join("rules.toml"),
+            create: false,
+        };
+        for contents in [
+            "[[rule]]\naction = \"deny\"\n",
+            "rule = [{ action = \"deny\" }]\n",
+            "[[rule]]\ncidr = \"10.0.0.0/8\"\naction = \"allow\"\n",
+        ] {
+            std::fs::write(&file.path, contents).unwrap();
+
+            append_allow_rule(&file, "abcd/fff0").unwrap();
+
+            let updated = std::fs::read_to_string(&file.path).unwrap();
+            let original: trusttunnel::rules::RulesConfig = toml::from_str(contents).unwrap();
+            let updated: trusttunnel::rules::RulesConfig = toml::from_str(&updated).unwrap();
+            assert_eq!(updated.rule.len(), 2);
+            assert_eq!(
+                updated.rule[0].client_random_prefix.as_deref(),
+                Some("abcd/fff0")
+            );
+            assert_eq!(
+                updated.rule[0].action,
+                trusttunnel::rules::RuleAction::Allow
+            );
+            assert_eq!(updated.rule[1].action, original.rule[0].action);
+            assert_eq!(updated.rule[1].cidr, original.rule[0].cidr);
+        }
+    }
+
+    #[test]
+    fn append_allow_rule_rejects_missing_or_invalid_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RulesFile {
+            path: dir.path().join("rules.toml"),
+            create: false,
+        };
+        let err = append_allow_rule(&file, "abcd/fff0").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!file.path.exists());
+
+        let invalid = "[[rule]]\naction = \"dnye\"\n";
+        std::fs::write(&file.path, invalid).unwrap();
+        let err = append_allow_rule(&file, "abcd/fff0").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), invalid);
     }
 
     #[test]

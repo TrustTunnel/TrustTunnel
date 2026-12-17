@@ -87,41 +87,20 @@ fn add_ip_rule(rules: &mut Vec<Rule>) {
     info!("Rule added successfully.");
 }
 
-fn add_client_random_rule(rules: &mut Vec<Rule>) {
-    let client_random_value = ask_for_input::<String>(
-        "Enter client random prefix (hex, format: prefix[/mask], e.g., aabbcc/ffff0000)",
-        None,
-    );
-
-    // Validate format
-    if let Some(slash_pos) = client_random_value.find('/') {
-        // Format: prefix/mask
-        let (prefix_part, mask_part) = client_random_value.split_at(slash_pos);
-        let mask_part = &mask_part[1..]; // Skip the '/'
-
-        if mask_part.is_empty() {
-            warn!("Invalid format: mask is empty after '/'. Skipping rule.");
-            return;
-        }
-
-        // Validate both prefix and mask are valid hex
-        if hex::decode(prefix_part).is_err() {
-            warn!("Invalid hex format in prefix part. Skipping rule.");
-            return;
-        }
-
-        if hex::decode(mask_part).is_err() {
-            warn!("Invalid hex format in mask part. Skipping rule.");
-            return;
-        }
-    } else {
-        // Format: just prefix
-        if hex::decode(&client_random_value).is_err() {
-            warn!("Invalid hex format. Skipping rule.");
-            return;
+fn ask_for_client_random_prefix(prompt: &str) -> String {
+    loop {
+        let value = ask_for_input::<String>(prompt, None);
+        match trusttunnel::rules::validate_client_random_prefix(&value) {
+            Ok(()) => return value,
+            Err(e) => warn!("Invalid client random prefix: {}. Please try again.", e),
         }
     }
+}
 
+fn add_client_random_rule(rules: &mut Vec<Rule>) {
+    let client_random_value = ask_for_client_random_prefix(
+        "Enter client random prefix (hex, format: prefix[/mask], e.g., aabbcc/ffff0000)",
+    );
     let action = ask_for_rule_action();
 
     rules.push(Rule {
@@ -146,40 +125,9 @@ fn add_combined_rule(rules: &mut Vec<Rule>) {
         return;
     }
 
-    let client_random_value = ask_for_input::<String>(
+    let client_random_value = ask_for_client_random_prefix(
         "Enter client random prefix (hex, format: prefix or prefix/mask, e.g., 001122 or 001122/ffff00)",
-        None,
     );
-
-    // Validate format
-    if let Some(slash_pos) = client_random_value.find('/') {
-        // Format: prefix/mask
-        let (prefix_part, mask_part) = client_random_value.split_at(slash_pos);
-        let mask_part = &mask_part[1..]; // Skip the '/'
-
-        if mask_part.is_empty() {
-            warn!("Invalid format: mask is empty after '/'. Skipping rule.");
-            return;
-        }
-
-        // Validate both prefix and mask are valid hex
-        if hex::decode(prefix_part).is_err() {
-            warn!("Invalid hex format in prefix part. Skipping rule.");
-            return;
-        }
-
-        if hex::decode(mask_part).is_err() {
-            warn!("Invalid hex format in mask part. Skipping rule.");
-            return;
-        }
-    } else {
-        // Format: just prefix
-        if hex::decode(&client_random_value).is_err() {
-            warn!("Invalid hex format. Skipping rule.");
-            return;
-        }
-    }
-
     let action = ask_for_rule_action();
 
     rules.push(Rule {
@@ -193,11 +141,16 @@ fn add_combined_rule(rules: &mut Vec<Rule>) {
 }
 
 fn ask_for_rule_action() -> RuleAction {
-    let action_str = ask_for_input::<String>("Action (allow/deny)", Some("allow".to_string()));
-
-    match action_str.to_lowercase().as_str() {
-        "deny" => RuleAction::Deny,
-        _ => RuleAction::Allow,
+    loop {
+        let action_str = ask_for_input::<String>("Action (allow/deny)", Some("allow".to_string()));
+        match action_str.to_lowercase().as_str() {
+            "allow" => return RuleAction::Allow,
+            "deny" => return RuleAction::Deny,
+            _ => warn!(
+                "Invalid action '{}'. Please enter 'allow' or 'deny'.",
+                action_str
+            ),
+        }
     }
 }
 

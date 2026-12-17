@@ -154,7 +154,7 @@ udp_connections_timeout_secs = 300
 # Path to credentials file
 credentials_file = "credentials.toml"
 
-# Path to rules file (optional)
+# Path to rules file (optional; if set, must exist and contain valid rules)
 rules_file = "rules.toml"
 
 # Listen protocol settings
@@ -283,6 +283,14 @@ client_random_prefix = "a0b0/f0f0"
 action = "deny"
 ```
 
+If `rules_file` is set in `vpn.toml`, the file must be readable and contain valid
+rules; otherwise the endpoint fails to start instead of allowing all connections.
+The endpoint CLI resolves relative `rules_file` paths from the directory containing
+`vpn.toml`. Use an absolute path for rules stored elsewhere.
+If `rules_file` is not set, filtering is disabled and all connections are allowed.
+An empty or comments-only rules file is valid and allows all connections by
+default.
+
 ---
 
 ## Settings Reference
@@ -300,7 +308,7 @@ action = "deny"
 | `tcp_connections_timeout_secs`          | Integer | `604800`      | Idle TCP connection timeout (1 week)                             |
 | `udp_connections_timeout_secs`          | Integer | `300`         | UDP connection timeout (5 minutes)                               |
 | `credentials_file`                      | String  | -             | Path to credentials file                                         |
-| `rules_file`                            | String  | -             | Path to rules file (optional)                                    |
+| `rules_file`                            | String  | -             | Path to rules file (optional; fails startup if set but invalid)  |
 | `speedtest_enable`                      | Boolean | `false`       | Enable speedtest handler on main hosts                           |
 | `ping_enable`                           | Boolean | `false`       | Enable ping handler on main hosts                                |
 | `ping_path`                             | String  | -             | Optional path prefix for ping on main hosts                      |
@@ -528,12 +536,27 @@ remain filtered.
 ### Rule Structure
 
 ```toml
+# CIDR rule
 [[rule]]
 cidr = "192.168.0.0/16"           # Optional: IP range in CIDR notation
-client_random_prefix = "aabbcc"   # Optional: Hex-encoded prefix or prefix/mask
-client_random_auth_key = "0011..." # Optional: Hex auth key for derived client random
 action = "allow"                  # Required: "allow" or "deny"
+
+# Client random prefix rule
+[[rule]]
+client_random_prefix = "aabbcc"   # Optional: Hex-encoded prefix or prefix/mask (max 32 bytes)
+action = "allow"
+
+# Auth key rule
+[[rule]]
+client_random_auth_key = "0011..." # Optional: Hex auth key for derived client random
+action = "allow"
 ```
+
+Rules files are parsed strictly. Unknown fields, a missing or unknown `action`,
+malformed CIDR notation, malformed hex or an empty `client_random_prefix` (or
+empty mask after `/`), `client_random_prefix` or mask components longer than
+32 bytes, and malformed hex in `client_random_auth_key` are configuration
+errors.
 
 ### Evaluation
 

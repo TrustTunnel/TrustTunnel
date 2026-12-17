@@ -1,6 +1,7 @@
 use crate::user_interaction::{ask_for_agreement, ask_for_input, checked_overwrite};
 use std::fs;
 use std::io::IsTerminal;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use trusttunnel::settings::{Settings, TlsHostsSettings};
 
@@ -264,10 +265,12 @@ Required in non-interactive mode."#,
                     )
                 });
             if checked_overwrite(&path, "Overwrite the existing library settings file?") {
+                let rules_path = rules_path_for_settings(built.rules_path, Path::new(&path))
+                    .expect("Couldn't resolve the rules file path");
                 let doc = composer::compose_document(
                     &built.settings,
                     &built.credentials_path,
-                    &built.rules_path,
+                    &rules_path,
                 );
                 fs::write(&path, doc).expect("Couldn't write the library settings to a file");
             }
@@ -315,6 +318,27 @@ Required in non-interactive mode."#,
     }
 
     0
+}
+
+fn rules_path_for_settings(rules_path: String, settings_path: &Path) -> std::io::Result<String> {
+    let settings_dir = settings_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if Path::new(&rules_path).is_absolute()
+        || std::path::absolute(settings_dir)? == std::env::current_dir()?
+    {
+        return Ok(rules_path);
+    }
+    std::path::absolute(rules_path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "rules file path is not UTF-8",
+            )
+        })
 }
 
 fn print_setup_complete_summary(
@@ -399,6 +423,29 @@ fn find_existent_settings<T: serde::de::DeserializeOwned>(path: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_path_follows_the_location_of_the_settings_file() {
+        let cwd = std::env::current_dir().unwrap();
+        let relative = "rules.toml".to_string();
+        let absolute = cwd.join(&relative);
+        assert_eq!(
+            rules_path_for_settings(relative.clone(), Path::new("vpn.toml")).unwrap(),
+            relative
+        );
+        assert_eq!(
+            rules_path_for_settings(relative, Path::new("config/vpn.toml")).unwrap(),
+            absolute.to_str().unwrap()
+        );
+        assert_eq!(
+            rules_path_for_settings(
+                absolute.to_str().unwrap().to_string(),
+                Path::new("config/vpn.toml")
+            )
+            .unwrap(),
+            absolute.to_str().unwrap()
+        );
+    }
 
     #[test]
     fn help_exits_successfully() {
