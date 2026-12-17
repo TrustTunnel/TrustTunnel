@@ -301,7 +301,7 @@ impl http_codec::PendingRespond for StreamSink {
         self.id.clone()
     }
 
-    fn send_intermediate_response(&self, response: ResponseHeaders) -> io::Result<()> {
+    fn send_intermediate_response(&mut self, response: ResponseHeaders) -> io::Result<()> {
         log_id!(
             debug,
             self.id,
@@ -481,6 +481,7 @@ pub(crate) fn encode_request(request: &RequestHeaders) -> Bytes {
             .uri
             .path_and_query()
             .map(http::uri::PathAndQuery::as_str)
+            .or_else(|| request.uri.authority().map(http::uri::Authority::as_str))
             .unwrap_or("/")
             .as_bytes(),
     );

@@ -38,6 +38,10 @@ pub(crate) trait PendingRequest: Send {
     /// Get the request headers
     fn request(&self) -> &RequestHeaders;
 
+    fn is_end_stream(&self) -> bool {
+        false
+    }
+
     /// Clone the request headers of the stream
     fn clone_request(&self) -> RequestHeaders {
         let request = self.request();
@@ -97,6 +101,10 @@ pub(crate) trait PendingRequest: Send {
             .map(String::from)
     }
 
+    fn into_request_body(self: Box<Self>) -> Box<dyn pipe::Source> {
+        self.finalize()
+    }
+
     /// Turn the pending request into the [`pipe::Source`] object
     fn finalize(self: Box<Self>) -> Box<dyn pipe::Source>;
 }
@@ -109,7 +117,7 @@ pub(crate) trait PendingRespond: Send {
 
     /// Send the intermediate response to a client. Unlike `send_response()`,
     /// it does not change the pending state of the object.
-    fn send_intermediate_response(&self, _: ResponseHeaders) -> io::Result<()> {
+    fn send_intermediate_response(&mut self, _: ResponseHeaders) -> io::Result<()> {
         Ok(())
     }
 

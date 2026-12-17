@@ -497,11 +497,21 @@ impl Http3Session {
         Self::flush_quic_data(&self.socket, &mut self.quic_conn);
     }
 
+    pub fn reset_upload(&mut self) {
+        self.quic_conn
+            .stream_shutdown(self.stream_id(), quiche::Shutdown::Write, 0x10c)
+            .unwrap();
+        Self::flush_quic_data(&self.socket, &mut self.quic_conn);
+    }
+
     pub async fn recv_response(&mut self) -> http::response::Parts {
         self.recv_response_with_method(&http::Method::GET).await
     }
 
-    async fn recv_response_with_method(&mut self, method: &http::Method) -> http::response::Parts {
+    pub async fn recv_response_with_method(
+        &mut self,
+        method: &http::Method,
+    ) -> http::response::Parts {
         Self::read_out_socket(&self.socket, &mut self.quic_conn);
         Self::flush_quic_data(&self.socket, &mut self.quic_conn);
 
@@ -524,7 +534,7 @@ impl Http3Session {
                         self.is_tunnel = true;
                     }
 
-                    if !self.is_tunnel {
+                    if !self.is_tunnel && !response.status.is_informational() {
                         loop {
                             let stream_id = self.stream_id();
                             match self

@@ -71,6 +71,7 @@ pub(crate) enum QuicSocketEvent {
     Readable(/* stream id */ u64),
     Writable(Vec</* stream id */ u64>),
     Close(/* stream id */ u64),
+    Reset(/* stream id */ u64),
 }
 
 /// Messages sent by [`QuicMultiplexer`] to [`QuicSocket`]s
@@ -784,6 +785,7 @@ impl QuicSocket {
         stream_id: u64,
         response: &ResponseHeaders,
         fin: bool,
+        additional: bool,
     ) -> io::Result<()> {
         let response: Vec<_> = std::iter::once(h3::HeaderRef::new(
             b":status",
@@ -797,23 +799,23 @@ impl QuicSocket {
         )
         .collect();
 
-        self.h3_conn
-            .lock()
-            .unwrap()
-            .send_response(
-                &mut self.quic_conn.lock().unwrap(),
-                stream_id,
-                response.as_slice(),
-                fin,
-            )
-            .map_err(|e| {
-                let kind = if matches!(e, h3::Error::StreamBlocked) {
-                    ErrorKind::WouldBlock
-                } else {
-                    ErrorKind::Other
-                };
-                io::Error::new(kind, e.to_string())
-            })?;
+        {
+            let mut h3 = self.h3_conn.lock().unwrap();
+            let mut conn = self.quic_conn.lock().unwrap();
+            if additional {
+                h3.send_additional_headers(&mut conn, stream_id, &response, false, fin)
+            } else {
+                h3.send_response(&mut conn, stream_id, &response, fin)
+            }
+        }
+        .map_err(|e| {
+            let kind = if matches!(e, h3::Error::StreamBlocked) {
+                ErrorKind::WouldBlock
+            } else {
+                ErrorKind::Other
+            };
+            io::Error::new(kind, e.to_string())
+        })?;
 
         self.flush_pending_data()
     }
@@ -1060,7 +1062,7 @@ impl QuicSocket {
                             .unwrap()
                             .into_parts()
                             .0;
-                        let _ = self.send_response(stream_id, &response, true);
+                        let _ = self.send_response(stream_id, &response, true, false);
                         Err(e)
                     }
                 }
@@ -1075,7 +1077,7 @@ impl QuicSocket {
                     stream_id,
                     err
                 );
-                Ok(Some(QuicSocketEvent::Close(stream_id)))
+                Ok(Some(QuicSocketEvent::Reset(stream_id)))
             }
             Ok((_, h3::Event::PriorityUpdate)) => Ok(None),
             Ok((_, h3::Event::GoAway)) => {

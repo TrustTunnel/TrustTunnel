@@ -39,6 +39,7 @@ struct Request {
 }
 
 struct RequestStream {
+    require_end_stream: bool,
     rx: RecvStream,
     id: log_utils::IdChain<u64>,
 }
@@ -224,8 +225,21 @@ impl http_codec::PendingRequest for Request {
         Ok(self.client_address)
     }
 
+    fn is_end_stream(&self) -> bool {
+        self.rx.is_end_stream()
+    }
+
+    fn into_request_body(self: Box<Self>) -> Box<dyn pipe::Source> {
+        Box::new(RequestStream {
+            require_end_stream: true,
+            rx: self.rx,
+            id: self.id,
+        })
+    }
+
     fn finalize(self: Box<Self>) -> Box<dyn pipe::Source> {
         Box::new(RequestStream {
+            require_end_stream: false,
             rx: self.rx,
             id: self.id,
         })
@@ -249,7 +263,9 @@ impl pipe::Source for RequestStream {
                 log_id!(trace, self.id, "H2 stream read {} bytes", chunk.len());
                 Ok(pipe::Data::Chunk(chunk))
             }
-            Some(Err(e)) if e.reason().is_none_or(|r| r == Reason::NO_ERROR) => {
+            Some(Err(e))
+                if !self.require_end_stream && e.reason().is_none_or(|r| r == Reason::NO_ERROR) =>
+            {
                 log_id!(trace, self.id, "H2 stream read EOF (NO_ERROR)");
                 Ok(pipe::Data::Eof)
             }
@@ -271,6 +287,15 @@ impl pipe::Source for RequestStream {
 impl http_codec::PendingRespond for Respond {
     fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()
+    }
+
+    fn send_intermediate_response(
+        &mut self,
+        response: http_codec::ResponseHeaders,
+    ) -> io::Result<()> {
+        self.tx
+            .send_informational(http::Response::from_parts(response, ()))
+            .map_err(h2_to_io_error)
     }
 
     fn send_response(

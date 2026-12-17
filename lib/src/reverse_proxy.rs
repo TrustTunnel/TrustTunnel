@@ -5,12 +5,15 @@ use crate::pipe::DuplexPipe;
 use crate::tcp_forwarder::TcpForwarder;
 use crate::tls_demultiplexer::Protocol;
 use crate::{core, forwarder, http1_codec, http_codec, log_id, log_utils, pipe, tunnel};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use http::{header, Method, StatusCode};
 use std::io;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 
 static ORIGINAL_PROTOCOL_HEADER: http::HeaderName =
     http::HeaderName::from_static("x-original-protocol");
@@ -108,30 +111,10 @@ async fn handle_stream(
     sni: String,
     log_id: &log_utils::IdChain<u64>,
 ) -> io::Result<()> {
-    let (request, respond) = stream.split();
+    let (request, mut respond) = stream.split();
     log_id!(trace, log_id, "Received request: {:?}", request.request());
 
-    let forwarder = Box::new(TcpForwarder::new_for_configured_destination(
-        context.clone(),
-    ));
     let settings = context.settings.reverse_proxy.as_ref().unwrap();
-    let (mut server_source, mut server_sink) = forwarder
-        .connect(
-            log_id.clone(),
-            forwarder::TcpConnectionMeta {
-                client_address: Ipv4Addr::UNSPECIFIED.into(),
-                destination: TcpDestination::Address(settings.server_address),
-                auth: None,
-                tls_domain: sni,
-                user_agent: None,
-            },
-        )
-        .await
-        .map_err(|e| match e {
-            tunnel::ConnectionError::Io(e) => e,
-            _ => io::Error::other(format!("{}", e)),
-        })?;
-
     let mut request_headers = request.clone_request();
     let original_version = request_headers.version;
     match protocol {
@@ -154,6 +137,36 @@ async fn handle_stream(
         http::HeaderValue::from_static(protocol.as_str()),
     );
 
+    let Some(framing) = prepare_request(&mut request_headers, protocol, request.is_end_stream())
+    else {
+        return send_error(respond, original_version, StatusCode::BAD_REQUEST);
+    };
+    let mut request = if request_headers.method == Method::CONNECT {
+        request.finalize()
+    } else {
+        request.into_request_body()
+    };
+    let idle = context.settings.tcp_connections_timeout;
+    let forwarder = Box::new(TcpForwarder::new_for_configured_destination(
+        context.clone(),
+    ));
+    let (mut server_source, mut server_sink) = forwarder
+        .connect(
+            log_id.clone(),
+            forwarder::TcpConnectionMeta {
+                client_address: Ipv4Addr::UNSPECIFIED.into(),
+                destination: TcpDestination::Address(settings.server_address),
+                auth: None,
+                tls_domain: sni,
+                user_agent: None,
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            tunnel::ConnectionError::Io(e) => e,
+            _ => io::Error::other(format!("{}", e)),
+        })?;
+
     let encoded = http1_codec::encode_request(&request_headers);
     log_id!(
         trace,
@@ -161,60 +174,55 @@ async fn handle_stream(
         "Sending translated request: {:?}",
         request_headers
     );
-    server_sink.write_all(encoded).await?;
+    timeout(idle, server_sink.write_all(encoded)).await??;
 
-    let mut buffer = BytesMut::new();
-    let (response, chunk, is_chunked) = loop {
-        match server_source.read().await? {
-            pipe::Data::Chunk(chunk) => {
-                server_source.consume(chunk.len())?;
-                buffer.put(chunk);
-            }
-            pipe::Data::Eof => {
-                // Upstream closed before sending a valid HTTP response. Reply with 502
-                // to avoid surfacing this as an H2 stream cancel to the client.
-                return send_bad_gateway(respond, original_version);
-            }
-        }
-
-        match http1_codec::decode_response(
-            buffer,
-            http1_codec::MAX_HEADERS_NUM,
-            http1_codec::MAX_RAW_HEADERS_SIZE,
-        )? {
-            http1_codec::DecodeStatus::Partial(b) => buffer = b,
-            http1_codec::DecodeStatus::Complete(mut h, tail) => {
-                h.version = original_version; // restore the version in case it was not the same
-                let transfer_encoding_raw = h
-                    .headers
-                    .get(http::header::TRANSFER_ENCODING)
-                    .and_then(|x| x.to_str().ok())
-                    .map(str::to_owned);
-                let is_chunked = transfer_encoding_raw
-                    .as_deref()
-                    .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-                if !matches!(protocol, Protocol::Http1) {
-                    // Strip hop-by-hop headers that are invalid in HTTP/2 and HTTP/3.
-                    h.headers.remove(http::header::CONNECTION);
-                    h.headers.remove(http::header::TRANSFER_ENCODING);
-                    h.headers.remove(http::header::UPGRADE);
-                    h.headers.remove(http::header::TE);
-                    h.headers.remove(http::header::TRAILER);
-                    h.headers
-                        .remove(http::HeaderName::from_static("keep-alive"));
-                    h.headers
-                        .remove(http::HeaderName::from_static("proxy-connection"));
-                }
-                break (h, tail.freeze(), is_chunked);
+    let result = {
+        let response = read_response(
+            &mut *server_source,
+            &mut *respond,
+            original_version,
+            protocol,
+        );
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => result,
+            result = upload(&mut *request, &mut *server_sink, framing, idle) => {
+                result?;
+                timeout(idle, response).await?
             }
         }
     };
+    let Some((mut response, chunk, is_chunked)) = result? else {
+        return send_error(respond, original_version, StatusCode::BAD_GATEWAY);
+    };
+
+    let tunnel = request_headers.method == Method::CONNECT && response.status.is_success();
+    let upgrade = protocol == Protocol::Http1
+        && response.status == StatusCode::SWITCHING_PROTOCOLS
+        && request_headers.headers.contains_key(header::UPGRADE)
+        && response.headers.contains_key(header::UPGRADE);
+    if tunnel || upgrade {
+        response.headers.remove(header::CONTENT_LENGTH);
+        response.headers.remove(header::TRANSFER_ENCODING);
+        let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
+        client_sink.write_all(chunk).await?;
+        return exchange(request, server_sink, server_source, client_sink, idle).await;
+    }
+    if response.status == StatusCode::SWITCHING_PROTOCOLS {
+        return send_error(respond, original_version, StatusCode::BAD_GATEWAY);
+    }
+    if http_codec::response_has_no_body(&request_headers.method, Some(response.status.as_u16())) {
+        return respond.send_response(response, true).map(|_| ());
+    }
 
     let content_length = response
         .headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|x| x.to_str().ok())
         .and_then(|x| x.parse::<usize>().ok());
+    if content_length.is_some_and(|len| chunk.len() > len) {
+        return send_error(respond, original_version, StatusCode::BAD_GATEWAY);
+    }
     // H3 streaming is fragile in practice; buffer reasonably small bodies to avoid truncation.
     if matches!(protocol, Protocol::Http3)
         && content_length.is_some_and(|x| x <= H3_BUFFERED_BODY_LIMIT)
@@ -223,7 +231,6 @@ async fn handle_stream(
         let mut body = BytesMut::with_capacity(total);
         let chunk_len = chunk.len();
         body.put(chunk);
-        server_source.consume(chunk_len)?;
 
         let mut remaining = total.saturating_sub(chunk_len);
         while remaining > 0 {
@@ -245,8 +252,6 @@ async fn handle_stream(
         client_sink.eof()?;
         return Ok(());
     }
-
-    let chunk_len = chunk.len();
 
     if is_chunked && !matches!(protocol, Protocol::Http1) {
         async fn need_more(
@@ -291,7 +296,7 @@ async fn handle_stream(
 
         let mut buffer = BytesMut::new();
         buffer.put(chunk);
-        server_source.consume(chunk_len)?;
+
         loop {
             // Ensure we have a full chunk size line.
             let line_end = loop {
@@ -374,9 +379,9 @@ async fn handle_stream(
         }
     }
 
+    let chunk_len = chunk.len();
     let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
     client_sink.write_all(chunk).await?;
-    server_source.consume(chunk_len)?;
 
     if let Some(mut remaining) = content_length.and_then(|x| x.checked_sub(chunk_len)) {
         log_id!(
@@ -404,20 +409,30 @@ async fn handle_stream(
         return Ok(());
     }
 
+    let mut incoming = pipe::SimplexPipe::new(
+        server_source,
+        client_sink,
+        |_, _| (),
+        pipe::SimplexDirection::Incoming,
+    );
+    incoming.exchange((), idle).await.map_err(|e| e.io)?;
+    Ok(())
+}
+
+async fn exchange(
+    request: Box<dyn pipe::Source>,
+    server_sink: Box<dyn pipe::Sink>,
+    server_source: Box<dyn pipe::Source>,
+    client_sink: Box<dyn pipe::Sink>,
+    idle: Duration,
+) -> io::Result<()> {
     let mut pipe = DuplexPipe::new(
-        (
-            pipe::SimplexDirection::Outgoing,
-            request.finalize(),
-            server_sink,
-        ),
+        (pipe::SimplexDirection::Outgoing, request, server_sink),
         (pipe::SimplexDirection::Incoming, server_source, client_sink),
         |_, _| (),
     );
 
-    match pipe
-        .exchange(context.settings.tcp_connections_timeout)
-        .await
-    {
+    match pipe.exchange(idle).await {
         Ok(()) => Ok(()),
         // HTTP/2 (and sometimes HTTP/3) can surface graceful stream closure
         // as UnexpectedEof once the response has already been delivered.
@@ -426,15 +441,443 @@ async fn handle_stream(
     }
 }
 
-fn send_bad_gateway(
+fn send_error(
     respond: Box<dyn http_codec::PendingRespond>,
     version: http::Version,
+    status: StatusCode,
 ) -> io::Result<()> {
     let response = http::Response::builder()
-        .status(http::StatusCode::BAD_GATEWAY)
+        .status(status)
+        .header(header::CONTENT_LENGTH, "0")
         .version(version)
         .body(())
-        .map_err(|e| io::Error::other(format!("bad gateway: {}", e)))?;
+        .map_err(io::Error::other)?;
     let (parts, _) = response.into_parts();
     respond.send_response(parts, true).map(|_| ())
+}
+
+async fn read_response(
+    source: &mut dyn pipe::Source,
+    respond: &mut dyn http_codec::PendingRespond,
+    original_version: http::Version,
+    protocol: Protocol,
+) -> io::Result<Option<(http_codec::ResponseHeaders, Bytes, bool)>> {
+    let mut buffer = BytesMut::new();
+    loop {
+        match http1_codec::decode_response(
+            buffer,
+            http1_codec::MAX_HEADERS_NUM,
+            http1_codec::MAX_RAW_HEADERS_SIZE,
+        )? {
+            http1_codec::DecodeStatus::Partial(mut b) => match source.read().await? {
+                pipe::Data::Chunk(chunk) => {
+                    source.consume(chunk.len())?;
+                    b.put(chunk);
+                    buffer = b;
+                }
+                pipe::Data::Eof => return Ok(None),
+            },
+            http1_codec::DecodeStatus::Complete(mut h, tail) => {
+                h.version = original_version; // restore the version in case it was not the same
+                let transfer_encoding_raw = h
+                    .headers
+                    .get(http::header::TRANSFER_ENCODING)
+                    .and_then(|x| x.to_str().ok());
+                let is_chunked =
+                    transfer_encoding_raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("chunked"));
+                if is_chunked {
+                    h.headers.remove(header::CONTENT_LENGTH);
+                }
+                if !matches!(protocol, Protocol::Http1) {
+                    // Strip hop-by-hop headers that are invalid in HTTP/2 and HTTP/3.
+                    h.headers.remove(http::header::CONNECTION);
+                    h.headers.remove(http::header::TRANSFER_ENCODING);
+                    h.headers.remove(http::header::UPGRADE);
+                    h.headers.remove(http::header::TE);
+                    h.headers.remove(http::header::TRAILER);
+                    h.headers
+                        .remove(http::HeaderName::from_static("keep-alive"));
+                    h.headers
+                        .remove(http::HeaderName::from_static("proxy-connection"));
+                }
+
+                if h.status.is_informational() && h.status != StatusCode::SWITCHING_PROTOCOLS {
+                    respond.send_intermediate_response(h)?;
+                    buffer = tail;
+                    continue;
+                }
+                return Ok(Some((h, tail.freeze(), is_chunked)));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Framing {
+    Empty,
+    Length(u64),
+    Chunked,
+    Http1Transfer,
+}
+
+fn prepare_request(
+    request: &mut http_codec::RequestHeaders,
+    protocol: Protocol,
+    ended: bool,
+) -> Option<Framing> {
+    let headers = &mut request.headers;
+    let translated = protocol != Protocol::Http1;
+    if let Some(value) = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+    {
+        let chunked = value
+            .to_str()
+            .ok()?
+            .rsplit(',')
+            .next()?
+            .trim()
+            .eq_ignore_ascii_case("chunked");
+        return (!translated
+            && chunked
+            && request.method != Method::CONNECT
+            && !headers.contains_key(header::CONTENT_LENGTH))
+        .then_some(Framing::Http1Transfer);
+    }
+    if translated {
+        if let Some(authority) = request.uri.authority() {
+            if headers.get_all(header::HOST).iter().any(|v| {
+                !v.as_bytes()
+                    .eq_ignore_ascii_case(authority.as_str().as_bytes())
+            }) {
+                return None;
+            }
+            headers.remove(header::HOST);
+        }
+        if [
+            header::CONNECTION,
+            header::UPGRADE,
+            header::HeaderName::from_static("keep-alive"),
+            header::HeaderName::from_static("proxy-connection"),
+        ]
+        .iter()
+        .any(|name| headers.contains_key(name))
+        {
+            return None;
+        }
+        for te in headers.get_all(header::TE) {
+            if !te.as_bytes().eq_ignore_ascii_case(b"trailers") {
+                return None;
+            }
+        }
+        headers.remove(header::TE);
+        headers.remove(header::TRAILER);
+    }
+
+    let mut length = None;
+    for value in headers.get_all(header::CONTENT_LENGTH) {
+        for field in value.to_str().ok()?.split(',') {
+            let field = field.trim_matches([' ', '\t']);
+            if !field.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = field.parse::<u64>().ok()?;
+            if length.is_some_and(|prev| prev != n) {
+                return None;
+            }
+            length = Some(n);
+        }
+    }
+    if request.method == Method::CONNECT {
+        if length.is_some_and(|n| n != 0) {
+            return None;
+        }
+        headers.remove(header::CONTENT_LENGTH);
+        return Some(Framing::Empty);
+    }
+    if let Some(n) = length {
+        if ended && n != 0 {
+            return None;
+        }
+        headers.insert(header::CONTENT_LENGTH, n.into());
+        return Some(Framing::Length(n));
+    }
+    if ended || !translated {
+        return Some(Framing::Empty);
+    }
+    headers.insert(
+        header::TRANSFER_ENCODING,
+        http::HeaderValue::from_static("chunked"),
+    );
+    Some(Framing::Chunked)
+}
+
+async fn upload(
+    source: &mut dyn pipe::Source,
+    sink: &mut dyn pipe::Sink,
+    mut framing: Framing,
+    idle: Duration,
+) -> io::Result<()> {
+    if framing == Framing::Http1Transfer {
+        return forward_http1_chunks(source, sink, idle).await;
+    }
+    if framing == Framing::Empty {
+        return Ok(());
+    }
+    loop {
+        match timeout(idle, source.read()).await?? {
+            pipe::Data::Chunk(bytes) => {
+                let size = bytes.len();
+                if size == 0 {
+                    continue;
+                }
+                timeout(idle, async {
+                    match &mut framing {
+                        Framing::Length(left) => {
+                            *left = left
+                                .checked_sub(size as u64)
+                                .ok_or(ErrorKind::InvalidData)?;
+                            sink.write_all(bytes).await
+                        }
+                        Framing::Chunked => {
+                            sink.write_all(Bytes::from(format!("{size:x}\r\n"))).await?;
+                            sink.write_all(bytes).await?;
+                            sink.write_all(Bytes::from_static(b"\r\n")).await
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+                .await??;
+                source.consume(size)?;
+            }
+            pipe::Data::Eof => {
+                return match framing {
+                    Framing::Chunked => {
+                        timeout(idle, sink.write_all(Bytes::from_static(b"0\r\n\r\n"))).await?
+                    }
+                    Framing::Length(0) => Ok(()),
+                    _ => Err(ErrorKind::InvalidData.into()),
+                }
+            }
+        }
+    }
+}
+
+async fn forward_http1_chunks(
+    source: &mut dyn pipe::Source,
+    sink: &mut dyn pipe::Sink,
+    idle: Duration,
+) -> io::Result<()> {
+    let mut buffer = BytesMut::new();
+    let mut remaining = 0;
+    let mut trailers = false;
+    let mut suffix = false;
+    loop {
+        if remaining > 0 && !buffer.is_empty() {
+            let n = remaining.min(buffer.len() as u64) as usize;
+            timeout(idle, sink.write_all(buffer.split_to(n).freeze())).await??;
+            remaining -= n as u64;
+            suffix = remaining == 0;
+            continue;
+        }
+        if suffix && buffer.len() >= 2 {
+            if &buffer[..2] != b"\r\n" {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            timeout(idle, sink.write_all(buffer.split_to(2).freeze())).await??;
+            suffix = false;
+            continue;
+        }
+        if trailers {
+            let mut headers = [httparse::EMPTY_HEADER; http1_codec::MAX_HEADERS_NUM];
+            if let httparse::Status::Complete((len, _)) =
+                httparse::parse_headers(&buffer, &mut headers)
+                    .map_err(|_| ErrorKind::InvalidData)?
+            {
+                return timeout(idle, sink.write_all(buffer.split_to(len).freeze())).await?;
+            }
+        } else if remaining == 0 && !suffix {
+            if let httparse::Status::Complete((len, size)) =
+                httparse::parse_chunk_size(&buffer).map_err(|_| ErrorKind::InvalidData)?
+            {
+                timeout(idle, sink.write_all(buffer.split_to(len).freeze())).await??;
+                remaining = size;
+                trailers = size == 0;
+                continue;
+            }
+        }
+        if buffer.len() >= http1_codec::MAX_RAW_HEADERS_SIZE {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let pipe::Data::Chunk(bytes) = timeout(idle, source.read()).await?? else {
+            return Err(ErrorKind::UnexpectedEof.into());
+        };
+        source.consume(bytes.len())?;
+        buffer.put(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn normalizes_framing() {
+        for protocol in [Protocol::Http2, Protocol::Http3] {
+            let mut request = http::Request::get("https://example.test/")
+                .header("host", "example.test")
+                .header("te", "trailers")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            assert_eq!(
+                prepare_request(&mut request, protocol, true),
+                Some(Framing::Empty)
+            );
+            assert!(request.headers.is_empty());
+            assert_eq!(
+                prepare_request(&mut request, protocol, false),
+                Some(Framing::Chunked)
+            );
+            assert_eq!(request.headers[header::TRANSFER_ENCODING], "chunked");
+            request.headers.clear();
+            request
+                .headers
+                .append(header::CONTENT_LENGTH, "03, 3".parse().unwrap());
+            request
+                .headers
+                .append(header::CONTENT_LENGTH, "3".parse().unwrap());
+            assert_eq!(
+                prepare_request(&mut request, protocol, false),
+                Some(Framing::Length(3))
+            );
+            assert_eq!(request.headers.len(), 1);
+            assert_eq!(request.headers[header::CONTENT_LENGTH], "3");
+            assert_eq!(prepare_request(&mut request, protocol, true), None);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_framing() {
+        for protocol in [Protocol::Http1, Protocol::Http2, Protocol::Http3] {
+            for length in ["", "+1", "-1", "3,4", "18446744073709551616"] {
+                let mut request = http::Request::post("/")
+                    .header("content-length", length)
+                    .body(())
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                assert_eq!(prepare_request(&mut request, protocol, false), None);
+            }
+            let mut request = http::Request::post("/")
+                .header("transfer-encoding", "chunked")
+                .header("content-length", "1")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            assert_eq!(prepare_request(&mut request, protocol, false), None);
+            request.headers.remove(header::CONTENT_LENGTH);
+            assert_eq!(
+                prepare_request(&mut request, protocol, false),
+                (protocol == Protocol::Http1).then_some(Framing::Http1Transfer)
+            );
+        }
+    }
+
+    #[test]
+    fn connect_has_no_http_body() {
+        for target in ["example.test:443", "https://example.test/"] {
+            let mut request = http::Request::connect(target)
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            assert_eq!(
+                prepare_request(&mut request, Protocol::Http3, false),
+                Some(Framing::Empty)
+            );
+            let wire = http1_codec::encode_request(&request);
+            let path = if target.starts_with("https") {
+                "/"
+            } else {
+                target
+            };
+            assert!(wire.starts_with(format!("CONNECT {path} HTTP/1.1\r\n").as_bytes()));
+            assert!(request.headers.is_empty());
+        }
+    }
+
+    struct Source(VecDeque<Bytes>);
+    #[async_trait]
+    impl pipe::Source for Source {
+        fn id(&self) -> log_utils::IdChain<u64> {
+            log_utils::IdChain::empty()
+        }
+        async fn read(&mut self) -> io::Result<pipe::Data> {
+            Ok(self
+                .0
+                .pop_front()
+                .map_or(pipe::Data::Eof, pipe::Data::Chunk))
+        }
+        fn consume(&mut self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    struct Sink(BytesMut);
+    #[async_trait]
+    impl pipe::Sink for Sink {
+        fn id(&self) -> log_utils::IdChain<u64> {
+            log_utils::IdChain::empty()
+        }
+        fn write(&mut self, bytes: Bytes) -> io::Result<Bytes> {
+            self.0.put(bytes);
+            Ok(Bytes::new())
+        }
+        fn eof(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+        async fn wait_writable(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_upload_boundaries() {
+        for (framing, input, expected, success) in [
+            (Framing::Length(3), "abc", "abc", true),
+            (Framing::Length(4), "abc", "abc", false),
+            (Framing::Length(2), "abc", "ab", false),
+            (Framing::Empty, "abc", "", true),
+            (
+                Framing::Chunked,
+                "ab",
+                "1\r\na\r\n1\r\nb\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                Framing::Http1Transfer,
+                "2\r\nab\r\n0\r\n\r\nextra",
+                "2\r\nab\r\n0\r\n\r\n",
+                true,
+            ),
+            (Framing::Http1Transfer, "2\r\nab", "2\r\nab", false),
+        ] {
+            let mut source = Source(
+                input
+                    .as_bytes()
+                    .chunks(1)
+                    .map(Bytes::copy_from_slice)
+                    .collect(),
+            );
+            let mut sink = Sink(BytesMut::new());
+            let result = upload(&mut source, &mut sink, framing, Duration::from_secs(1)).await;
+            assert_eq!(result.is_ok(), success, "{framing:?} {result:?}");
+            assert_eq!(sink.0, expected);
+        }
+    }
 }

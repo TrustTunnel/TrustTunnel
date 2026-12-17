@@ -182,6 +182,12 @@ protocol/deep-link format, library API) when relevant.
    **Rationale**: keeps the core library reusable and testable independently
    of the binary.
 
+3. When translating HTTP versions, determine request body framing before
+   sending backend headers. Only switch to bidirectional byte forwarding
+   after a successful CONNECT or protocol upgrade.
+
+   **Rationale**: request boundaries must remain independent of response framing.
+
 ### II. Code Quality Standards
 
 1. Follow `rustfmt` defaults. Validate with `make lint-rust`.

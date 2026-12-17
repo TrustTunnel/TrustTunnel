@@ -354,6 +354,23 @@ async fn run_endpoint(
     allow_private_network_connections: bool,
     rules_engine: Option<RulesEngine>,
 ) {
+    run_endpoint_with_compatibility(
+        endpoint_address,
+        proxy_address,
+        allow_private_network_connections,
+        rules_engine,
+        false,
+    )
+    .await;
+}
+
+async fn run_endpoint_with_compatibility(
+    endpoint_address: &SocketAddr,
+    proxy_address: &SocketAddr,
+    allow_private_network_connections: bool,
+    rules_engine: Option<RulesEngine>,
+    compatibility: bool,
+) {
     let mut builder = Settings::builder()
         .listen_address(endpoint_address)
         .unwrap()
@@ -366,6 +383,7 @@ async fn run_endpoint(
             ReverseProxySettings::builder()
                 .server_address(proxy_address)
                 .unwrap()
+                .h3_backward_compatibility(compatibility)
                 .path_mask("/hello".to_string())
                 .build()
                 .unwrap(),
@@ -468,4 +486,229 @@ async fn request_handler_chunked(
     Ok(Response::builder()
         .body(box_body(StreamBody::new(stream::iter(chunks))))
         .unwrap())
+}
+
+async fn check_upload(version: http::Version, known_length: bool) {
+    let endpoint = common::make_endpoint_address();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
+            let headers = request.headers();
+            if known_length {
+                assert_eq!(headers["content-length"], "11");
+                assert!(!headers.contains_key("transfer-encoding"));
+            } else {
+                assert_eq!(headers["transfer-encoding"], "chunked");
+                assert!(!headers.contains_key("content-length"));
+            }
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "hello world");
+            Ok::<_, Infallible>(Response::new(http_body_util::Full::new(body)))
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(socket), service)
+            .await
+            .unwrap();
+    };
+    let client = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut request = Request::post(format!(
+            "https://{}:{}/hello/upload",
+            common::MAIN_DOMAIN_NAME,
+            endpoint.port()
+        ));
+        if known_length {
+            request = request.header("content-length", "11");
+        }
+        let frames = ["hello ", "world"]
+            .map(|s| Ok::<_, Infallible>(http_body::Frame::data(Bytes::from_static(s.as_bytes()))));
+        let request = request.body(StreamBody::new(stream::iter(frames))).unwrap();
+        if version == http::Version::HTTP_3 {
+            let mut conn =
+                common::Http3Session::connect(&endpoint, common::MAIN_DOMAIN_NAME, None).await;
+            conn.send_request(request).await;
+            conn.send(stream::empty::<Bytes>()).await;
+            assert_eq!(conn.recv_response().await.status, http::StatusCode::OK);
+            let mut buf = [0; 32];
+            let n = conn.recv(&mut buf).await;
+            assert_eq!(&buf[..n], b"hello world");
+        } else {
+            let stream = common::establish_tls_connection(
+                common::MAIN_DOMAIN_NAME,
+                &endpoint,
+                Some(net_utils::HTTP2_ALPN.as_bytes()),
+            )
+            .await;
+            let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                hyper_util::rt::TokioExecutor::new(),
+                TokioIo::new(stream),
+            )
+            .await
+            .unwrap();
+            tokio::spawn(conn);
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "hello world"
+            );
+        }
+    };
+    tokio::select! {
+        _ = run_endpoint(&endpoint, &address, true, None) => unreachable!(),
+        _ = async { tokio::join!(backend, client); } => (),
+        _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("upload timed out"),
+    }
+}
+
+#[tokio::test]
+async fn h2_upload() {
+    for known in [true, false] {
+        check_upload(http::Version::HTTP_2, known).await;
+    }
+}
+
+#[tokio::test]
+async fn h3_upload() {
+    for known in [true, false] {
+        check_upload(http::Version::HTTP_3, known).await;
+    }
+}
+
+#[tokio::test]
+async fn h3_early_response_and_legacy_tunnel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for tunnel in [false, true] {
+        let endpoint = common::make_endpoint_address();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backend = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            if tunnel {
+                assert!(headers.starts_with("CONNECT / HTTP/1.1"));
+                assert!(!headers.contains("transfer-encoding"));
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let mut buf = [0; 4];
+                socket.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                socket.write_all(b"pong").await.unwrap();
+            } else {
+                assert!(headers.contains("transfer-encoding: chunked"));
+                socket
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut buf = Vec::new();
+                socket.read_to_end(&mut buf).await.unwrap();
+                assert!(buf.is_empty());
+            }
+        };
+        let client = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let name = format!("hello.{}", common::MAIN_DOMAIN_NAME);
+            let mut conn = common::Http3Session::connect(&endpoint, &name, None).await;
+            let url = format!("https://{name}:{}/", endpoint.port());
+            let request = if tunnel {
+                Request::get(url)
+            } else {
+                Request::post(url).header("expect", "100-continue")
+            };
+            conn.send_request(request.body(common::EmptyBody::new()).unwrap())
+                .await;
+            if tunnel {
+                assert_eq!(
+                    conn.recv_response_with_method(&http::Method::CONNECT)
+                        .await
+                        .status,
+                    http::StatusCode::OK
+                );
+                conn.send(stream::iter([Bytes::from_static(b"ping")])).await;
+                let mut buf = [0; 4];
+                assert_eq!(conn.recv(&mut buf).await, 4);
+                assert_eq!(&buf, b"pong");
+            } else {
+                assert_eq!(
+                    conn.recv_response().await.status,
+                    http::StatusCode::CONTINUE
+                );
+                assert_eq!(
+                    conn.recv_response().await.status,
+                    http::StatusCode::NO_CONTENT
+                );
+            }
+        };
+        tokio::select! {
+            _ = run_endpoint_with_compatibility(&endpoint, &address, true, None, tunnel) => unreachable!(),
+            _ = async { tokio::join!(backend, client); } => (),
+            _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("timed out, tunnel={tunnel}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_upload_does_not_finish_chunked_body() {
+    use tokio::io::AsyncReadExt;
+    for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        let endpoint = common::make_endpoint_address();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sent = tokio::sync::Notify::new();
+        let backend = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n3\r\nabc\r\n") {
+                buf.push(socket.read_u8().await.unwrap());
+            }
+            sent.notify_one();
+            buf.clear();
+            socket.read_to_end(&mut buf).await.unwrap();
+            assert!(buf.is_empty(), "{version:?} {buf:?}");
+        };
+        let client = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let request = Request::post(format!(
+                "https://{}:{}/hello/upload",
+                common::MAIN_DOMAIN_NAME,
+                endpoint.port()
+            ));
+            let data = Bytes::from_static(b"abc");
+            if version == http::Version::HTTP_3 {
+                let mut conn =
+                    common::Http3Session::connect(&endpoint, common::MAIN_DOMAIN_NAME, None).await;
+                conn.send_request(request.body(http_body_util::Full::new(data)).unwrap())
+                    .await;
+                sent.notified().await;
+                conn.reset_upload();
+                std::future::pending::<()>().await;
+            } else {
+                let stream = common::establish_tls_connection(
+                    common::MAIN_DOMAIN_NAME,
+                    &endpoint,
+                    Some(net_utils::HTTP2_ALPN.as_bytes()),
+                )
+                .await;
+                let (mut sender, conn) = h2::client::handshake(stream).await.unwrap();
+                tokio::spawn(conn);
+                let (_response, mut upload) = sender
+                    .send_request(request.body(()).unwrap(), false)
+                    .unwrap();
+                upload.send_data(data, false).unwrap();
+                sent.notified().await;
+                upload.send_reset(h2::Reason::NO_ERROR);
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = run_endpoint(&endpoint, &address, true, None) => unreachable!(),
+            _ = client => unreachable!(),
+            _ = backend => (),
+            _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("cancel timed out for {version:?}"),
+        }
+    }
 }

@@ -9,7 +9,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) struct Http3Codec {
     socket: Arc<QuicSocket>,
@@ -28,9 +28,15 @@ enum StreamMessage {
     Shutdown(u64, Option<quiche::Shutdown>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadEvent {
+    Readable,
+    Reset,
+}
+
 struct Stream {
     /// Sends messages to [`StreamSource.readable_event_rx`]
-    readable_event_tx: mpsc::Sender<()>,
+    readable_event_tx: watch::Sender<ReadEvent>,
     /// Sends messages to [`StreamSink.writable_event_rx`]
     writable_event_tx: mpsc::Sender<()>,
     read_shutdown: bool,
@@ -47,7 +53,7 @@ struct StreamSource {
     request: RequestHeaders,
     socket: Arc<QuicSocket>,
     /// Receives messages from [`Stream.readable_event_tx`]
-    readable_event_rx: mpsc::Receiver<()>,
+    readable_event_rx: watch::Receiver<ReadEvent>,
     /// Sends messages to [`Http3Codec.stream_rx`]
     codec_tx: Arc<mpsc::UnboundedSender<StreamMessage>>,
     id: log_utils::IdChain<u64>,
@@ -65,6 +71,7 @@ struct StreamSink {
     /// (see [`StreamSink::wait_writable()`]) to avoid busy loops.
     data_frame_overhead: usize,
     id: log_utils::IdChain<u64>,
+    sent_informational: bool,
     /// Unsent response headers stored when `send_response()` encounters
     /// `StreamBlocked`. Consumed on the first `wait_writable()` cycle.
     /// The second boolean parameter represents EOF.
@@ -171,7 +178,15 @@ impl Http3Codec {
                 self.notify_writable_streams(streams);
                 Ok(None)
             }
+            QuicSocketEvent::Reset(stream_id) => {
+                if let Some(stream) = self.streams.get(&stream_id) {
+                    stream.readable_event_tx.send_replace(ReadEvent::Reset);
+                }
+                let _ = self.on_stream_shutdown(stream_id, Some(quiche::Shutdown::Read));
+                Ok(None)
+            }
             QuicSocketEvent::Close(stream_id) => {
+                let _ = self.on_stream_readable(stream_id);
                 // Client finished sending request body; keep write side open for response.
                 let _ = self.on_stream_shutdown(stream_id, Some(quiche::Shutdown::Read));
                 Ok(None)
@@ -184,7 +199,7 @@ impl Http3Codec {
         stream_id: u64,
         request: RequestHeaders,
     ) -> io::Result<Box<dyn http_codec::Stream>> {
-        let (readable_tx, readable_rx) = mpsc::channel(1);
+        let (readable_tx, readable_rx) = watch::channel(ReadEvent::Readable);
         let (writable_tx, writable_rx) = mpsc::channel(1);
         let request_method = request.method.clone();
 
@@ -219,6 +234,7 @@ impl Http3Codec {
                 codec_tx: self.codec_tx.clone(),
                 data_frame_overhead: net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY,
                 id,
+                sent_informational: false,
                 pending_response: None,
                 request_method,
                 is_body_allowed: false,
@@ -233,15 +249,8 @@ impl Http3Codec {
             .get_mut(&stream_id)
             .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
 
-        match stream.readable_event_tx.try_send(()) {
-            // `Full` is not considered as an error in this case, as the stream does not need
-            // multiple `readable` messages in the queue
-            Ok(_) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(e) => Err(io::Error::other(format!(
-                "Failed to send stream readable event: {}",
-                e
-            ))),
-        }
+        stream.readable_event_tx.send_modify(|_| {});
+        Ok(())
     }
 
     fn notify_writable_streams(&self, streams: Vec<u64>) {
@@ -386,6 +395,10 @@ impl http_codec::PendingRequest for StreamSource {
         self.socket.peer_addr().map(|x| x.ip())
     }
 
+    fn is_end_stream(&self) -> bool {
+        self.socket.stream_finished(self.stream_id)
+    }
+
     fn finalize(self: Box<Self>) -> Box<dyn pipe::Source> {
         self
     }
@@ -399,16 +412,22 @@ impl pipe::Source for StreamSource {
 
     async fn read(&mut self) -> io::Result<pipe::Data> {
         loop {
+            if *self.readable_event_rx.borrow_and_update() == ReadEvent::Reset {
+                return Err(ErrorKind::ConnectionReset.into());
+            }
             match self.socket.read(self.stream_id)? {
                 Some(chunk) => return Ok(pipe::Data::Chunk(chunk)),
                 None => {
                     if self.socket.stream_finished(self.stream_id) {
+                        if *self.readable_event_rx.borrow() == ReadEvent::Reset {
+                            return Err(ErrorKind::ConnectionReset.into());
+                        }
                         return Ok(pipe::Data::Eof);
                     } else {
-                        match self.readable_event_rx.recv().await {
-                            None => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
-                            Some(_) => continue,
-                        }
+                        self.readable_event_rx
+                            .changed()
+                            .await
+                            .map_err(|_| ErrorKind::UnexpectedEof)?;
                     }
                 }
             }
@@ -456,7 +475,12 @@ impl StreamSink {
 
     fn try_send_pending_response(&mut self) -> io::Result<()> {
         if let Some((ref response, eof)) = self.pending_response {
-            match self.socket.send_response(self.stream_id, response, false) {
+            match self.socket.send_response(
+                self.stream_id,
+                response,
+                false,
+                self.sent_informational,
+            ) {
                 Ok(()) => {
                     self.pending_response = None;
                     if eof {
@@ -523,6 +547,13 @@ impl StreamSink {
 impl http_codec::PendingRespond for StreamSink {
     fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()
+    }
+
+    fn send_intermediate_response(&mut self, response: ResponseHeaders) -> io::Result<()> {
+        self.socket
+            .send_response(self.stream_id, &response, false, self.sent_informational)?;
+        self.sent_informational = true;
+        Ok(())
     }
 
     fn send_response(
