@@ -296,6 +296,7 @@ impl http_codec::PendingRequest for StreamSource {
     }
 }
 
+#[async_trait]
 impl http_codec::PendingRespond for StreamSink {
     fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()
@@ -314,6 +315,10 @@ impl http_codec::PendingRespond for StreamSink {
             .ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))?
             .try_send(encode_response(response))
             .map_err(|e| io::Error::other(format!("Failed to put response in queue: {}", e)))
+    }
+
+    async fn flush_intermediate_response(&mut self) -> io::Result<()> {
+        self.wait_writable().await
     }
 
     fn send_response(

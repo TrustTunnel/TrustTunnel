@@ -712,3 +712,117 @@ async fn cancelled_upload_does_not_finish_chunked_body() {
         }
     }
 }
+
+async fn with_backend_response<F: Future<Output = ()>>(
+    response: &str,
+    client: impl FnOnce(SocketAddr) -> F,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let endpoint = common::make_endpoint_address();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let backend = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = run_endpoint(&endpoint, &address, true, None) => unreachable!(),
+        _ = backend => unreachable!(),
+        _ = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            client(endpoint).await;
+        } => (),
+        _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("response timed out"),
+    }
+}
+
+#[tokio::test]
+async fn h1_consecutive_informational_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let response = concat!(
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    );
+    with_backend_response(response, |endpoint| async move {
+        let mut stream =
+            common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &endpoint, None).await;
+        stream
+            .write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bytes = String::new();
+        stream.read_to_string(&mut bytes).await.unwrap();
+        let parts: Vec<_> = bytes.split("\r\n\r\n").collect();
+        assert_eq!(parts.len(), 4, "{bytes}");
+        for (headers, code) in parts.iter().zip([100, 103, 200]) {
+            assert!(
+                headers.starts_with(&format!("HTTP/1.1 {code}")),
+                "{headers}"
+            );
+        }
+        assert_eq!(parts[3], "ok");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn h3_informational_headers_wait_for_flow_control() {
+    let padding = "x".repeat(165);
+    let response: String = [103, 103, 204]
+        .iter()
+        .enumerate()
+        .map(|(i, status)| {
+            format!("HTTP/1.1 {status} Status\r\nX-Sequence: {i}\r\nX-Pad: {padding}\r\n\r\n")
+        })
+        .collect();
+    with_backend_response(&response, |endpoint| async move {
+        let name = common::MAIN_DOMAIN_NAME;
+        let mut conn = common::Http3Session::connect_with_window(&endpoint, name, None, 256).await;
+        conn.send_request(
+            Request::get(format!("https://{name}:{}/hello", endpoint.port()))
+                .body(common::EmptyBody::new())
+                .unwrap(),
+        )
+        .await;
+        for (i, code) in [103, 103, 204].iter().enumerate() {
+            let response = conn.recv_response().await;
+            assert_eq!(response.status.as_u16(), *code);
+            assert_eq!(response.headers["x-sequence"], i.to_string());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn h2_rejects_unsupported_transfer_codings() {
+    for coding in ["gzip, chunked", "gzip\r\nTransfer-Encoding: chunked"] {
+        let response = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {coding}\r\n\r\n0\r\n\r\n");
+        with_backend_response(&response, |endpoint| async move {
+            let (response, body) = path_h2_client(&endpoint).await;
+            assert_eq!(response.status, http::StatusCode::BAD_GATEWAY);
+            assert!(body.is_empty());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn h3_dechunks_repeated_transfer_encoding_fields() {
+    let response = concat!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: ,\r\n",
+        "Transfer-Encoding: ChUnKeD\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+    );
+    with_backend_response(response, |endpoint| async move {
+        let (response, body) = path_h3_client(&endpoint).await;
+        assert_eq!(response.status, http::StatusCode::OK);
+        assert!(!response.headers.contains_key("transfer-encoding"));
+        assert_eq!(body, "ok");
+    })
+    .await;
+}

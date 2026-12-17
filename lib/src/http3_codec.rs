@@ -72,9 +72,7 @@ struct StreamSink {
     data_frame_overhead: usize,
     id: log_utils::IdChain<u64>,
     sent_informational: bool,
-    /// Unsent response headers stored when `send_response()` encounters
-    /// `StreamBlocked`. Consumed on the first `wait_writable()` cycle.
-    /// The second boolean parameter represents EOF.
+    /// Informational or final headers and their EOF flag, retried by `flush()` on StreamBlocked.
     pending_response: Option<(ResponseHeaders, bool)>,
     request_method: http::Method,
     is_body_allowed: bool,
@@ -482,6 +480,9 @@ impl StreamSink {
                 self.sent_informational,
             ) {
                 Ok(()) => {
+                    if response.status.is_informational() {
+                        self.sent_informational = true;
+                    }
                     self.pending_response = None;
                     if eof {
                         self.is_closed = true;
@@ -544,16 +545,19 @@ impl StreamSink {
     }
 }
 
+#[async_trait]
 impl http_codec::PendingRespond for StreamSink {
     fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()
     }
 
     fn send_intermediate_response(&mut self, response: ResponseHeaders) -> io::Result<()> {
-        self.socket
-            .send_response(self.stream_id, &response, false, self.sent_informational)?;
-        self.sent_informational = true;
-        Ok(())
+        self.pending_response = Some((response, false));
+        self.try_send_pending_response()
+    }
+
+    async fn flush_intermediate_response(&mut self) -> io::Result<()> {
+        pipe::Sink::flush(self).await
     }
 
     fn send_response(

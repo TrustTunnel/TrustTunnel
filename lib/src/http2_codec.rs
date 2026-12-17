@@ -284,6 +284,7 @@ impl pipe::Source for RequestStream {
     }
 }
 
+#[async_trait]
 impl http_codec::PendingRespond for Respond {
     fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()

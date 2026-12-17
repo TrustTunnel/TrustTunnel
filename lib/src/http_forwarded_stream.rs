@@ -271,9 +271,8 @@ impl pipe::Sink for ForwardedStreamSink {
         }
 
         match &mut self.state {
-            SinkState::Idle | SinkState::WaitingResponse(_) => {
-                Err(io::Error::other("Invalid state"))
-            }
+            SinkState::Idle => Err(io::Error::other("Invalid state")),
+            SinkState::WaitingResponse(x) => x.respond.flush_intermediate_response().await,
             SinkState::WaitingChunkPrefix(_) | SinkState::WaitingChunkSuffix(_) => Ok(()),
             SinkState::TransferringBodyNonEncoded(x) => x.sink.wait_writable().await,
             SinkState::TransferringBodyChunked(x) => x.sink.wait_writable().await,
@@ -282,7 +281,10 @@ impl pipe::Sink for ForwardedStreamSink {
 
     async fn flush(&mut self) -> io::Result<()> {
         let sink = match self.state {
-            SinkState::Idle | SinkState::WaitingResponse(_) => return Ok(()),
+            SinkState::Idle => return Ok(()),
+            SinkState::WaitingResponse(ref mut x) => {
+                return x.respond.flush_intermediate_response().await
+            }
             SinkState::TransferringBodyNonEncoded(ref mut x) => &mut x.sink,
             SinkState::WaitingChunkPrefix(ref mut x) => &mut x.sink,
             SinkState::TransferringBodyChunked(ref mut x) => &mut x.sink,

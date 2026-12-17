@@ -137,16 +137,16 @@ async fn handle_stream(
         http::HeaderValue::from_static(protocol.as_str()),
     );
 
+    let idle = context.settings.tcp_connections_timeout;
     let Some(framing) = prepare_request(&mut request_headers, protocol, request.is_end_stream())
     else {
-        return send_error(respond, original_version, StatusCode::BAD_REQUEST);
+        return send_error(respond, original_version, StatusCode::BAD_REQUEST, idle).await;
     };
     let mut request = if request_headers.method == Method::CONNECT {
         request.finalize()
     } else {
         request.into_request_body()
     };
-    let idle = context.settings.tcp_connections_timeout;
     let forwarder = Box::new(TcpForwarder::new_for_configured_destination(
         context.clone(),
     ));
@@ -182,6 +182,8 @@ async fn handle_stream(
             &mut *respond,
             original_version,
             protocol,
+            &request_headers.method,
+            idle,
         );
         tokio::pin!(response);
         tokio::select! {
@@ -193,7 +195,7 @@ async fn handle_stream(
         }
     };
     let Some((mut response, chunk, is_chunked)) = result? else {
-        return send_error(respond, original_version, StatusCode::BAD_GATEWAY);
+        return send_error(respond, original_version, StatusCode::BAD_GATEWAY, idle).await;
     };
 
     let tunnel = request_headers.method == Method::CONNECT && response.status.is_success();
@@ -204,15 +206,15 @@ async fn handle_stream(
     if tunnel || upgrade {
         response.headers.remove(header::CONTENT_LENGTH);
         response.headers.remove(header::TRANSFER_ENCODING);
-        let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
+        let mut client_sink = send_headers(respond, response, false, idle).await?;
         client_sink.write_all(chunk).await?;
         return exchange(request, server_sink, server_source, client_sink, idle).await;
     }
     if response.status == StatusCode::SWITCHING_PROTOCOLS {
-        return send_error(respond, original_version, StatusCode::BAD_GATEWAY);
+        return send_error(respond, original_version, StatusCode::BAD_GATEWAY, idle).await;
     }
     if http_codec::response_has_no_body(&request_headers.method, Some(response.status.as_u16())) {
-        return respond.send_response(response, true).map(|_| ());
+        return send_headers(respond, response, true, idle).await.map(drop);
     }
 
     let content_length = response
@@ -221,7 +223,7 @@ async fn handle_stream(
         .and_then(|x| x.to_str().ok())
         .and_then(|x| x.parse::<usize>().ok());
     if content_length.is_some_and(|len| chunk.len() > len) {
-        return send_error(respond, original_version, StatusCode::BAD_GATEWAY);
+        return send_error(respond, original_version, StatusCode::BAD_GATEWAY, idle).await;
     }
     // H3 streaming is fragile in practice; buffer reasonably small bodies to avoid truncation.
     if matches!(protocol, Protocol::Http3)
@@ -247,7 +249,7 @@ async fn handle_stream(
             }
         }
 
-        let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
+        let mut client_sink = send_headers(respond, response, false, idle).await?;
         client_sink.write_all(body.freeze()).await?;
         client_sink.eof()?;
         return Ok(());
@@ -277,10 +279,12 @@ async fn handle_stream(
         let mut respond_opt = Some(respond);
         let mut response_opt = Some(response);
         let mut client_sink: Option<Box<dyn pipe::Sink>> = None;
-        let ensure_client_sink = |response_opt: &mut Option<http_codec::ResponseHeaders>,
-                                  respond_opt: &mut Option<Box<dyn http_codec::PendingRespond>>,
-                                  client_sink: &mut Option<Box<dyn pipe::Sink>>|
-         -> io::Result<()> {
+        async fn ensure_client_sink(
+            response_opt: &mut Option<http_codec::ResponseHeaders>,
+            respond_opt: &mut Option<Box<dyn http_codec::PendingRespond>>,
+            client_sink: &mut Option<Box<dyn pipe::Sink>>,
+            idle: Duration,
+        ) -> io::Result<()> {
             if client_sink.is_some() {
                 return Ok(());
             }
@@ -290,9 +294,9 @@ async fn handle_stream(
             let respond = respond_opt
                 .take()
                 .ok_or_else(|| io::Error::other("missing respond"))?;
-            *client_sink = Some(respond.send_response(response, false)?.into_pipe_sink());
+            *client_sink = Some(send_headers(respond, response, false, idle).await?);
             Ok(())
-        };
+        }
 
         let mut buffer = BytesMut::new();
         buffer.put(chunk);
@@ -337,12 +341,14 @@ async fn handle_stream(
                         resp.headers
                             .insert(http::header::CONTENT_LENGTH, buffered_body.len().into());
                     }
-                    ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
+                    ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink, idle)
+                        .await?;
                     if let Some(sink) = client_sink.as_mut() {
                         sink.write_all(buffered_body.split().freeze()).await?;
                     }
                 }
-                ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
+                ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink, idle)
+                    .await?;
                 if let Some(sink) = client_sink.as_mut() {
                     sink.eof()?;
                 }
@@ -364,7 +370,8 @@ async fn handle_stream(
                 buffered_body.put(data.clone());
                 if buffered_body.len() > H3_BUFFERED_BODY_LIMIT {
                     // Fall back to streaming without a known length.
-                    ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
+                    ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink, idle)
+                        .await?;
                     if let Some(sink) = client_sink.as_mut() {
                         sink.write_all(buffered_body.split().freeze()).await?;
                     }
@@ -372,7 +379,7 @@ async fn handle_stream(
                 continue;
             }
 
-            ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
+            ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink, idle).await?;
             if let Some(sink) = client_sink.as_mut() {
                 sink.write_all(data).await?;
             }
@@ -380,7 +387,7 @@ async fn handle_stream(
     }
 
     let chunk_len = chunk.len();
-    let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
+    let mut client_sink = send_headers(respond, response, false, idle).await?;
     client_sink.write_all(chunk).await?;
 
     if let Some(mut remaining) = content_length.and_then(|x| x.checked_sub(chunk_len)) {
@@ -441,10 +448,22 @@ async fn exchange(
     }
 }
 
-fn send_error(
+async fn send_headers(
+    respond: Box<dyn http_codec::PendingRespond>,
+    response: http_codec::ResponseHeaders,
+    eof: bool,
+    idle: Duration,
+) -> io::Result<Box<dyn pipe::Sink>> {
+    let mut sink = respond.send_response(response, eof)?.into_pipe_sink();
+    timeout(idle, sink.flush()).await??;
+    Ok(sink)
+}
+
+async fn send_error(
     respond: Box<dyn http_codec::PendingRespond>,
     version: http::Version,
     status: StatusCode,
+    idle: Duration,
 ) -> io::Result<()> {
     let response = http::Response::builder()
         .status(status)
@@ -453,7 +472,21 @@ fn send_error(
         .body(())
         .map_err(io::Error::other)?;
     let (parts, _) = response.into_parts();
-    respond.send_response(parts, true).map(|_| ())
+    send_headers(respond, parts, true, idle).await.map(drop)
+}
+
+// HTTP/2 and HTTP/3 cannot carry residual transfer codings after dechunking.
+fn supports_transfer_encoding(headers: &http::HeaderMap) -> bool {
+    let mut codings = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|s| !s.is_empty());
+    codings
+        .next_back()
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"chunked"))
+        && codings.next().is_none()
 }
 
 async fn read_response(
@@ -461,6 +494,8 @@ async fn read_response(
     respond: &mut dyn http_codec::PendingRespond,
     original_version: http::Version,
     protocol: Protocol,
+    method: &Method,
+    idle: Duration,
 ) -> io::Result<Option<(http_codec::ResponseHeaders, Bytes, bool)>> {
     let mut buffer = BytesMut::new();
     loop {
@@ -479,14 +514,18 @@ async fn read_response(
             },
             http1_codec::DecodeStatus::Complete(mut h, tail) => {
                 h.version = original_version; // restore the version in case it was not the same
-                let transfer_encoding_raw = h
-                    .headers
-                    .get(http::header::TRANSFER_ENCODING)
-                    .and_then(|x| x.to_str().ok());
-                let is_chunked =
-                    transfer_encoding_raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("chunked"));
-                if is_chunked {
+                let mut is_chunked = false;
+                if h.headers.contains_key(header::TRANSFER_ENCODING) {
                     h.headers.remove(header::CONTENT_LENGTH);
+                    if protocol != Protocol::Http1
+                        && !http_codec::response_has_no_body(method, Some(h.status.as_u16()))
+                        && !(*method == Method::CONNECT && h.status.is_success())
+                    {
+                        if !supports_transfer_encoding(&h.headers) {
+                            return Ok(None);
+                        }
+                        is_chunked = true;
+                    }
                 }
                 if !matches!(protocol, Protocol::Http1) {
                     // Strip hop-by-hop headers that are invalid in HTTP/2 and HTTP/3.
@@ -503,6 +542,7 @@ async fn read_response(
 
                 if h.status.is_informational() && h.status != StatusCode::SWITCHING_PROTOCOLS {
                     respond.send_intermediate_response(h)?;
+                    timeout(idle, respond.flush_intermediate_response()).await??;
                     buffer = tail;
                     continue;
                 }
@@ -723,6 +763,30 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::collections::VecDeque;
+
+    #[test]
+    fn checks_all_transfer_codings() {
+        for (fields, supported) in [
+            (vec!["ChUnKeD"], true),
+            (vec![",", " chunked , "], true),
+            (vec!["gzip, chunked"], false),
+            (vec!["gzip", "chunked"], false),
+            (vec!["chunked", "gzip"], false),
+            (vec!["chunked, chunked"], false),
+            (vec!["x-chunked"], false),
+            (vec![""], false),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            for value in fields {
+                headers.append(header::TRANSFER_ENCODING, value.parse().unwrap());
+            }
+            assert_eq!(
+                supports_transfer_encoding(&headers),
+                supported,
+                "{headers:?}"
+            );
+        }
+    }
 
     #[test]
     fn normalizes_framing() {

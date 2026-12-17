@@ -331,6 +331,15 @@ pub struct Http3Session {
 
 impl Http3Session {
     pub async fn connect(peer: &SocketAddr, server_name: &str, alpn: Option<&[u8]>) -> Self {
+        Self::connect_with_window(peer, server_name, alpn, 1_000_000).await
+    }
+
+    pub async fn connect_with_window(
+        peer: &SocketAddr,
+        server_name: &str,
+        alpn: Option<&[u8]>,
+        window: u64,
+    ) -> Self {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
         let mut scid = [0; quiche::MAX_CONN_ID_LEN];
@@ -344,7 +353,7 @@ impl Http3Session {
         config.set_max_recv_udp_payload_size(MAX_QUIC_UDP_PAYLOAD_SIZE);
         config.set_max_send_udp_payload_size(MAX_QUIC_UDP_PAYLOAD_SIZE);
         config.set_initial_max_data(10_000_000);
-        config.set_initial_max_stream_data_bidi_local(1_000_000);
+        config.set_initial_max_stream_data_bidi_local(window);
         config.set_initial_max_stream_data_bidi_remote(1_000_000);
         config.set_initial_max_stream_data_uni(1_000_000);
         config.set_initial_max_streams_bidi(100);

@@ -110,6 +110,7 @@ pub(crate) trait PendingRequest: Send {
 }
 
 /// Encapsulates a non-responded transmitting part of an HTTP stream state
+#[async_trait]
 pub(crate) trait PendingRespond: Send {
     /// Get the request ID for logging
     #[allow(dead_code)]
@@ -118,6 +119,11 @@ pub(crate) trait PendingRespond: Send {
     /// Send the intermediate response to a client. Unlike `send_response()`,
     /// it does not change the pending state of the object.
     fn send_intermediate_response(&mut self, _: ResponseHeaders) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Wait until the next response can be sent without overtaking pending headers.
+    async fn flush_intermediate_response(&mut self) -> io::Result<()> {
         Ok(())
     }
 

@@ -53,7 +53,7 @@ pub(crate) struct QuicSocket {
     udp_socket: Arc<UdpSocket>,
     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
     h3_conn: Arc<std::sync::Mutex<h3::Connection>>,
-    waiting_writable_streams: std::sync::Mutex<HashSet<u64>>,
+    waiting_writable_streams: std::sync::Mutex<HashMap<u64, usize>>,
     /// Streams whose graceful FIN is waiting for send capacity.
     ///
     /// Works around <https://github.com/cloudflare/quiche/issues/2800>.
@@ -802,11 +802,22 @@ impl QuicSocket {
         {
             let mut h3 = self.h3_conn.lock().unwrap();
             let mut conn = self.quic_conn.lock().unwrap();
-            if additional {
+            let result = if additional {
                 h3.send_additional_headers(&mut conn, stream_id, &response, false, fin)
             } else {
                 h3.send_response(&mut conn, stream_id, &response, fin)
+            };
+            // A HEADERS frame must fit in full. Retrying at the same capacity spins.
+            if matches!(result, Err(h3::Error::StreamBlocked)) {
+                let capacity = conn.stream_capacity(stream_id).map_err(io::Error::other)?;
+                self.waiting_writable_streams.lock().unwrap().insert(
+                    stream_id,
+                    capacity
+                        .saturating_add(1)
+                        .max(net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY),
+                );
             }
+            result
         }
         .map_err(|e| {
             let kind = if matches!(e, h3::Error::StreamBlocked) {
@@ -884,7 +895,8 @@ impl QuicSocket {
         self.waiting_writable_streams
             .lock()
             .unwrap()
-            .insert(stream_id);
+            .entry(stream_id)
+            .or_insert(net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY);
     }
 
     pub fn shutdown_stream(&self, stream_id: u64, direction: quiche::Shutdown) {
@@ -944,17 +956,17 @@ impl QuicSocket {
                         let writable_streams: Vec<_> = {
                             let mut quic_conn = self.quic_conn.lock().unwrap();
                             let mut waiting_streams = self.waiting_writable_streams.lock().unwrap();
-                            // Avoid emitting Writable events for streams with negligible capacity.
-                            let writable_streams: Vec<_> = waiting_streams
-                                .iter()
-                                .filter(|id| {
-                                    quic_conn.stream_capacity(**id).map_or(true, |x| {
-                                        x >= net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY
-                                    })
-                                })
-                                .copied()
-                                .collect();
-                            waiting_streams.retain(|id| !writable_streams.contains(id));
+                            let mut writable_streams = Vec::new();
+                            waiting_streams.retain(|&id, minimum| {
+                                if quic_conn
+                                    .stream_capacity(id)
+                                    .is_ok_and(|cap| cap < *minimum)
+                                {
+                                    return true;
+                                }
+                                writable_streams.push(id);
+                                false
+                            });
                             writable_streams
                         };
 
