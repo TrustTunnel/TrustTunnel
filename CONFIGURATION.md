@@ -556,6 +556,9 @@ client_random_auth_key = "0011..." # Optional: Hex auth key for derived client r
 action = "allow"
 ```
 
+Declare each rule using the `[[rule]]` array-of-tables syntax. Other forms of the
+`rule` field, including inline arrays, are configuration errors.
+
 Rules files are parsed strictly. Unknown fields, a missing or unknown `action`,
 malformed CIDR notation, malformed hex or an empty `client_random_prefix` (or
 empty mask after `/`), `client_random_prefix` or mask components longer than

@@ -1708,13 +1708,17 @@ where
             serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e))
         })?;
 
-    let rules_config: rules::RulesConfig = toml_edit::de::from_str(&content).map_err(|e| {
-        serde::de::Error::custom(format!(
-            "Couldn't parse rules file '{}': {}",
-            path,
-            e.message()
-        ))
-    })?;
+    let rules_config = content
+        .parse::<Document>()
+        .map_err(toml_edit::de::Error::from)
+        .and_then(rules::RulesConfig::from_toml_document)
+        .map_err(|e| {
+            serde::de::Error::custom(format!(
+                "Couldn't parse rules file '{}': {}",
+                path,
+                e.message()
+            ))
+        })?;
 
     rules_config
         .validate()
@@ -2102,6 +2106,14 @@ action = "deny"
         let (_dir, path) = write_rules_file("[[rule]\naction = \"deny\"\n");
         let err = parse_settings_rules_error(&path);
         assert!(err.contains("Couldn't parse rules file"), "error={err}");
+    }
+
+    #[test]
+    fn rules_file_inline_array_fails_deserialization() {
+        let (_dir, path) = write_rules_file("rule = [{ action = \"deny\" }]\n");
+        let err = parse_settings_rules_error(&path);
+        assert!(err.contains("Couldn't parse rules file"), "error={err}");
+        assert!(err.contains("[[rule]]"), "error={err}");
     }
 
     #[test]

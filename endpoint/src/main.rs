@@ -875,7 +875,7 @@ fn append_allow_rule(rules_file: &RulesFile, client_random_prefix: &str) -> std:
     let mut doc: Document = content
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let config: trusttunnel::rules::RulesConfig = toml_edit::de::from_document(doc.clone())
+    let config = trusttunnel::rules::RulesConfig::from_toml_document(doc.clone())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.message()))?;
     config
         .validate()
@@ -888,22 +888,20 @@ fn append_allow_rule(rules_file: &RulesFile, client_random_prefix: &str) -> std:
     );
     new_rule.insert("action", toml_edit::value("allow"));
 
-    let rules = doc
+    let tables = doc
         .entry("rule")
-        .or_insert(Item::ArrayOfTables(Default::default()));
-    if let Some(tables) = rules.as_array_of_tables_mut() {
-        let mut updated = toml_edit::ArrayOfTables::new();
-        updated.push(new_rule);
-        updated.extend(tables.iter().cloned());
-        *tables = updated;
-    } else if let Some(array) = rules.as_array_mut() {
-        array.insert(0, new_rule.into_inline_table());
-    } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid rules format",
-        ));
-    }
+        .or_insert(Item::ArrayOfTables(Default::default()))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "rules must be specified as [[rule]] tables",
+            )
+        })?;
+    let mut updated = toml_edit::ArrayOfTables::new();
+    updated.push(new_rule);
+    updated.extend(tables.iter().cloned());
+    *tables = updated;
 
     let updated = doc.to_string();
     if let Some(mut file) = existing {
@@ -1272,7 +1270,6 @@ mod tests {
         };
         for contents in [
             "[[rule]]\naction = \"deny\"\n",
-            "rule = [{ action = \"deny\" }]\n",
             "[[rule]]\ncidr = \"10.0.0.0/8\"\naction = \"allow\"\n",
         ] {
             std::fs::write(&file.path, contents).unwrap();
@@ -1307,11 +1304,16 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(!file.path.exists());
 
-        let invalid = "[[rule]]\naction = \"dnye\"\n";
-        std::fs::write(&file.path, invalid).unwrap();
-        let err = append_allow_rule(&file, "abcd/fff0").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), invalid);
+        for invalid in [
+            "[[rule]]\naction = \"dnye\"\n",
+            "rule = [{ action = \"deny\" }]\n",
+            "rule = []\n",
+        ] {
+            std::fs::write(&file.path, invalid).unwrap();
+            let err = append_allow_rule(&file, "abcd/fff0").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(&file.path).unwrap(), invalid);
+        }
     }
 
     #[cfg(unix)]

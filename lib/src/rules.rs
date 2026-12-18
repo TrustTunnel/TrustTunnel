@@ -46,6 +46,19 @@ pub struct RulesConfig {
 }
 
 impl RulesConfig {
+    /// Deserialize rules declared as `[[rule]]` tables in a TOML document.
+    pub fn from_toml_document(doc: toml_edit::Document) -> Result<Self, toml_edit::de::Error> {
+        if doc
+            .get("rule")
+            .is_some_and(|item| !item.is_array_of_tables())
+        {
+            return Err(serde::de::Error::custom(
+                "rules must be specified as [[rule]] tables",
+            ));
+        }
+        toml_edit::de::from_document(doc)
+    }
+
     /// Validate all rules so that configuration mistakes fail closed.
     pub fn validate(&self) -> Result<(), String> {
         for (index, rule) in self.rule.iter().enumerate() {
@@ -877,15 +890,32 @@ mod tests {
 
     #[test]
     fn test_rules_config_rejects_unknown_fields() {
-        let err =
-            toml_edit::de::from_str::<RulesConfig>("unknown = 1\n[[rule]]\naction = \"deny\"\n")
-                .unwrap_err();
-        assert!(err.message().contains("unknown field"));
-
-        let err = toml_edit::de::from_str::<RulesConfig>(
-            "[[rule]]\ncidrr = \"10.0.0.0/8\"\naction = \"deny\"\n",
+        let err = RulesConfig::from_toml_document(
+            "unknown = 1\n[[rule]]\naction = \"deny\"\n"
+                .parse()
+                .unwrap(),
         )
         .unwrap_err();
         assert!(err.message().contains("unknown field"));
+
+        let err = RulesConfig::from_toml_document(
+            "[[rule]]\ncidrr = \"10.0.0.0/8\"\naction = \"deny\"\n"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.message().contains("unknown field"));
+    }
+
+    #[test]
+    fn test_rules_config_rejects_unsupported_rule_format() {
+        for contents in [
+            "rule = [{ action = \"deny\" }]",
+            "rule = []",
+            "[rule]\naction = \"deny\"",
+        ] {
+            let err = RulesConfig::from_toml_document(contents.parse().unwrap()).unwrap_err();
+            assert!(err.message().contains("[[rule]]"), "{err}");
+        }
     }
 }
