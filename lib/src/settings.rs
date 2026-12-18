@@ -16,6 +16,7 @@ use toml_edit::{Document, Item};
 pub type Socks5BuilderResult<T> = Result<T, Socks5Error>;
 
 pub enum ValidationError {
+    InvalidConnectionLimit(&'static str),
     /// [`Settings.listen_address`] is not set
     ListenAddressNotSet,
     /// Invalid [`TlsHostsSettings.main_hosts`]
@@ -44,6 +45,7 @@ pub enum ValidationError {
 impl Debug for ValidationError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidConnectionLimit(key) => write!(f, "Invalid connection_limits.{key}"),
             Self::ListenAddressNotSet => write!(f, "Listen address is not set"),
             Self::MainTlsHostInfo(x) => write!(f, "Invalid main TLS hosts: {}", x),
             Self::PingTlsHostInfo(x) => write!(f, "Invalid ping TLS hosts: {}", x),
@@ -80,6 +82,48 @@ impl Debug for Socks5Error {
     }
 }
 
+/// Endpoint-wide inbound connection limits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectionLimits {
+    pub max_connections: usize,
+    pub max_pending_per_ip: usize,
+    pub max_quic_handshakes: usize,
+    pub max_quic_connections: usize,
+    pub auth_timeout_secs: u32,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 4096,
+            max_pending_per_ip: 32,
+            max_quic_handshakes: 512,
+            max_quic_connections: 2048,
+            auth_timeout_secs: 15,
+        }
+    }
+}
+
+impl ConnectionLimits {
+    fn validate(&self) -> Result<(), ValidationError> {
+        for (key, value) in [
+            ("max_connections", self.max_connections),
+            ("max_pending_per_ip", self.max_pending_per_ip),
+            ("max_quic_handshakes", self.max_quic_handshakes),
+            ("max_quic_connections", self.max_quic_connections),
+        ] {
+            if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&value) {
+                return Err(ValidationError::InvalidConnectionLimit(key));
+            }
+        }
+        if self.auth_timeout_secs == 0 {
+            return Err(ValidationError::InvalidConnectionLimit("auth_timeout_secs"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "rt_doc", derive(Getter, RuntimeDoc))]
 pub struct Settings {
@@ -95,6 +139,9 @@ pub struct Settings {
     /// are always allowed.
     #[serde(default = "Settings::default_allow_private_network_connections")]
     pub(crate) allow_private_network_connections: bool,
+    /// Limits on incoming TCP and QUIC connections
+    #[serde(default)]
+    pub(crate) connection_limits: ConnectionLimits,
     /// Timeout of an incoming TLS handshake
     #[serde(default = "Settings::default_tls_handshake_timeout")]
     #[serde(rename = "tls_handshake_timeout_secs")]
@@ -559,6 +606,8 @@ impl Settings {
             return Err(ValidationError::ListenAddressNotSet);
         }
 
+        self.connection_limits.validate()?;
+
         self.reverse_proxy
             .as_ref()
             .map(ReverseProxySettings::validate)
@@ -687,6 +736,7 @@ impl Default for Settings {
             listen_address: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             ipv6_available: false,
             allow_private_network_connections: true,
+            connection_limits: ConnectionLimits::default(),
             tls_handshake_timeout: Settings::default_tls_handshake_timeout(),
             client_listener_timeout: Settings::default_client_listener_timeout(),
             connection_establishment_timeout: Settings::default_connection_establishment_timeout(),
@@ -959,6 +1009,7 @@ impl SettingsBuilder {
                 ipv6_available: Settings::default_ipv6_available(),
                 allow_private_network_connections:
                     Settings::default_allow_private_network_connections(),
+                connection_limits: ConnectionLimits::default(),
                 tls_handshake_timeout: Settings::default_tls_handshake_timeout(),
                 client_listener_timeout: Settings::default_client_listener_timeout(),
                 connection_establishment_timeout:
@@ -1038,6 +1089,11 @@ impl SettingsBuilder {
     /// Set timeout of TLS handshake
     pub fn tls_handshake_timeout(mut self, v: Duration) -> Self {
         self.settings.tls_handshake_timeout = v;
+        self
+    }
+
+    pub fn connection_limits(mut self, limits: ConnectionLimits) -> Self {
+        self.settings.connection_limits = limits;
         self
     }
 
@@ -1770,6 +1826,46 @@ fn demangle_toml_string(x: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_limits_default_and_partial_override() {
+        let config = "listen_address = '127.0.0.1:8443'\n[listen_protocols.http1]\n";
+        let settings: Settings = toml::from_str(config).unwrap();
+        assert_eq!(settings.connection_limits, ConnectionLimits::default());
+        let settings: Settings = toml::from_str(&format!(
+            "{config}[connection_limits]\nmax_pending_per_ip = 128"
+        ))
+        .unwrap();
+        assert_eq!(
+            settings.connection_limits,
+            ConnectionLimits {
+                max_pending_per_ip: 128,
+                ..Default::default()
+            }
+        );
+        settings.validate().unwrap();
+    }
+
+    #[test]
+    fn connection_limits_reject_invalid_values() {
+        for key in [
+            "max_connections",
+            "max_pending_per_ip",
+            "max_quic_handshakes",
+            "max_quic_connections",
+            "auth_timeout_secs",
+        ] {
+            let limits: ConnectionLimits = toml::from_str(&format!("{key} = 0")).unwrap();
+            assert!(
+                matches!(limits.validate(), Err(ValidationError::InvalidConnectionLimit(name)) if name == key)
+            );
+        }
+        let limits = ConnectionLimits {
+            max_connections: tokio::sync::Semaphore::MAX_PERMITS + 1,
+            ..Default::default()
+        };
+        assert!(limits.validate().is_err());
+    }
 
     #[test]
     fn default_auth_failure_status_code_is_407() {

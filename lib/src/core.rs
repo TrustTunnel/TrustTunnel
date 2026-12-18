@@ -1,4 +1,4 @@
-use crate::connection_limiter::ConnectionLimiter;
+use crate::connection_limiter::{AdmissionLimiter, ConnectionLimiter, PendingGuard};
 use crate::direct_forwarder::DirectForwarder;
 use crate::forwarder::Forwarder;
 use crate::http1_codec::Http1Codec;
@@ -84,6 +84,7 @@ pub(crate) struct Context {
     pub metrics: Arc<Metrics>,
     next_client_id: Arc<AtomicU64>,
     next_tunnel_id: Arc<AtomicU64>,
+    admission: Arc<AdmissionLimiter>,
     pub connection_limiter: Option<Arc<ConnectionLimiter>>,
 }
 
@@ -148,6 +149,7 @@ impl Core {
                     TlsDemux::new(&settings, &tls_hosts_settings)
                         .map_err(|e| Error::TlsDemultiplexer(e.to_string()))?,
                 )),
+                admission: Arc::new(AdmissionLimiter::new(&settings.connection_limits)),
                 icmp_forwarder: if settings.icmp.is_none() {
                     None
                 } else {
@@ -342,10 +344,14 @@ impl Core {
                 }
             };
 
+            let Some((slot, pending)) = self.context.admission.try_acquire(client_addr.ip()) else {
+                continue;
+            };
             tokio::spawn({
                 let context = self.context.clone();
                 let tls_listener = tls_listener.clone();
                 async move {
+                    let _slot = slot;
                     log_id!(trace, client_id, "Starting TLS handshake");
                     let handshake_timeout = context.settings.tls_handshake_timeout;
                     match tokio::time::timeout(handshake_timeout, tls_listener.listen(stream))
@@ -361,6 +367,7 @@ impl Core {
                             if let Err((client_id, message)) = Core::on_new_tls_connection(
                                 context.clone(),
                                 acceptor,
+                                pending,
                                 net_utils::unmap_ipv6(client_addr.ip()),
                                 client_id,
                             )
@@ -404,6 +411,7 @@ impl Core {
             socket,
             self.context.tls_demux.clone(),
             self.context.next_client_id.clone(),
+            self.context.admission.clone(),
         )?;
 
         loop {
@@ -432,6 +440,7 @@ impl Core {
     async fn on_new_tls_connection(
         context: Arc<Context>,
         acceptor: TlsAcceptor,
+        pending: PendingGuard,
         client_ip: std::net::IpAddr,
         client_id: log_utils::IdChain<u64>,
     ) -> Result<(), (log_utils::IdChain<u64>, String)> {
@@ -564,6 +573,7 @@ impl Core {
                     },
                     tls_connection_meta.sni,
                     tls_connection_meta.sni_auth_creds,
+                    pending,
                     tunnel_id,
                 )
                 .await
@@ -653,9 +663,10 @@ impl Core {
 
     async fn on_new_quic_connection(
         context: Arc<Context>,
-        socket: QuicSocket,
+        mut socket: QuicSocket,
         client_id: log_utils::IdChain<u64>,
     ) {
+        let pending = socket.take_pending();
         let client_ip = socket
             .peer_addr()
             .ok()
@@ -702,6 +713,7 @@ impl Core {
                     Box::new(Http3Codec::new(socket, tunnel_id.clone())),
                     sni,
                     sni_auth_creds,
+                    pending,
                     tunnel_id,
                 )
                 .await
@@ -791,6 +803,7 @@ impl Core {
         codec: Box<dyn HttpCodec>,
         server_name: String,
         sni_auth_creds: Option<String>,
+        pending: PendingGuard,
         tunnel_id: log_utils::IdChain<u64>,
     ) {
         // Resolve the username for SNI credentials (if any) so the session counter
@@ -851,7 +864,7 @@ impl Core {
         );
 
         log_id!(trace, tunnel_id, "Listening for client tunnel");
-        match tunnel.listen().await {
+        match tunnel.listen(pending).await {
             Ok(_) => log_id!(debug, tunnel_id, "Tunnel stopped gracefully"),
             Err(e) => log_id!(debug, tunnel_id, "Tunnel stopped with error: {}", e),
         }
@@ -903,6 +916,7 @@ impl Default for Context {
             metrics: Metrics::new(false).unwrap(),
             next_client_id: Default::default(),
             next_tunnel_id: Default::default(),
+            admission: Arc::new(AdmissionLimiter::new(&settings.connection_limits)),
             connection_limiter: None,
         }
     }

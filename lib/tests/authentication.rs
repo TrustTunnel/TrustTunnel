@@ -19,6 +19,28 @@ use trusttunnel::settings::{
 mod common;
 
 #[tokio::test]
+async fn pending_limit_spans_tcp_tls_and_quic() {
+    let addr = common::make_endpoint_address();
+    let client = async {
+        let _quic = common::Http3Session::connect(&addr, common::MAIN_DOMAIN_NAME, None).await;
+        let _handshake = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let connect =
+            || common::try_establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, None);
+        let idle = connect().await.unwrap();
+        assert!(connect().await.is_err());
+        drop(idle);
+        while connect().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = common::run_endpoint_with_limits(&addr, trusttunnel::settings::ConnectionLimits {max_pending_per_ip: 3, ..Default::default()}) => unreachable!(),
+        _ = client => (),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("Timed out"),
+    }
+}
+
+#[tokio::test]
 async fn registry_proxy_auth_success() {
     common::set_up_logger();
     let endpoint_address = common::make_endpoint_address();

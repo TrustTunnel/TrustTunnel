@@ -1,5 +1,5 @@
 use crate::authentication::Status;
-use crate::connection_limiter::ConnectionGuard;
+use crate::connection_limiter::{ConnectionGuard, PendingGuard};
 use crate::downstream::{
     Downstream, PendingDatagramMultiplexerRequest, PendingDemultiplexedRequest,
     PendingTcpConnectRequest,
@@ -15,6 +15,8 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Extract the username from base64-encoded `username:password` credentials.
 fn decode_username(creds: &str) -> Option<String> {
@@ -90,7 +92,7 @@ impl Tunnel {
         }
     }
 
-    pub async fn listen(&mut self) -> io::Result<()> {
+    pub async fn listen(&mut self, pending: PendingGuard) -> io::Result<()> {
         let (mut shutdown_notification, _shutdown_completion) = {
             let shutdown = self.context.shutdown.lock().unwrap();
             (shutdown.notification_handler(), shutdown.completion_guard())
@@ -102,7 +104,7 @@ impl Tunnel {
                     Err(e) => Err(io::Error::other(format!("{}", e))),
                 }
             }
-            x = self.listen_inner() => x,
+            x = self.listen_inner(pending) => x,
         }
     }
 
@@ -124,36 +126,44 @@ impl Tunnel {
         }
     }
 
-    async fn listen_inner(&mut self) -> io::Result<()> {
+    async fn listen_inner(&mut self, pending: PendingGuard) -> io::Result<()> {
+        let mut pending =
+            matches!(self.authentication_policy, AuthenticationPolicy::Default).then_some(pending);
+        let idle_timeout = self.context.settings.client_listener_timeout;
+        let auth_timeout = Duration::from_secs(
+            self.context
+                .settings
+                .connection_limits
+                .auth_timeout_secs
+                .into(),
+        );
+        let auth_deadline = Instant::now() + auth_timeout.min(idle_timeout);
         loop {
             log_id!(trace, self.id, "Tunnel waiting for request");
-            let request = match tokio::time::timeout(
-                self.context.settings.client_listener_timeout,
-                self.downstream.listen(),
-            )
-            .await
-            {
-                Ok(Ok(None)) => {
-                    log_id!(debug, self.id, "Tunnel closed gracefully");
-                    return Ok(());
-                }
-                Ok(Ok(Some(r))) => {
-                    log_id!(trace, self.id, "Tunnel received request");
-                    r
-                }
-                Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-                    log_id!(debug, self.id, "Tunnel closed gracefully");
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    log_id!(trace, self.id, "Tunnel listen error: {}", e);
-                    return Err(e);
-                }
-                Err(_) => {
-                    log_id!(trace, self.id, "Tunnel listen timeout");
-                    return Err(io::Error::from(ErrorKind::TimedOut));
-                }
-            };
+            let deadline = pending.as_ref().map(|_| auth_deadline);
+            let request =
+                match tokio::time::timeout(idle_timeout, self.downstream.listen(deadline)).await {
+                    Ok(Ok(None)) => {
+                        log_id!(debug, self.id, "Tunnel closed gracefully");
+                        return Ok(());
+                    }
+                    Ok(Ok(Some(r))) => {
+                        log_id!(trace, self.id, "Tunnel received request");
+                        r
+                    }
+                    Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => {
+                        log_id!(debug, self.id, "Tunnel closed gracefully");
+                        return Ok(());
+                    }
+                    Ok(Err(e)) => {
+                        log_id!(trace, self.id, "Tunnel listen error: {}", e);
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        log_id!(trace, self.id, "Tunnel listen timeout");
+                        return Err(io::Error::from(ErrorKind::TimedOut));
+                    }
+                };
 
             let context = self.context.clone();
             let forwarder = self.forwarder.clone();
@@ -178,50 +188,74 @@ impl Tunnel {
                 }
             };
 
-            // For proxy-basic connections, lazily acquire the connection slot on the first
-            // authenticated request. This means the limit applies to active tunnels that have
-            // sent at least one request, not to idle connections. This is done before spawning
-            // so the guard lifetime matches the tunnel, not an individual request task.
-            if self.connection_guard.is_none() {
-                if let Some(limiter) = self.context.connection_limiter.as_ref() {
-                    let auth_info = request
-                        .auth_info()
-                        .map(|x| x.map(authentication::Source::into_owned));
-                    let protocol = self.downstream.protocol();
-                    if let Ok(Some(source)) = auth_info {
-                        let authenticated = self
-                            .context
-                            .authenticator
-                            .as_ref()
-                            .map(|a| a.authenticate(&source, &self.id) == Status::Pass)
-                            .unwrap_or(false);
-                        if authenticated {
-                            let creds = match &source {
-                                authentication::Source::ProxyBasic(s) => s.as_ref(),
-                                authentication::Source::Sni(s) => s.as_ref(),
-                            };
-                            match limiter.try_acquire(creds, protocol) {
-                                Some(guard) => {
-                                    self.connection_guard = Some(guard);
-                                }
-                                None => {
-                                    log_id!(
-                                        debug,
-                                        self.id,
-                                        "Connection limit exceeded, closing tunnel"
-                                    );
-                                    request.fail_request(ConnectionError::Authentication(
-                                        "Connection limit exceeded".to_string(),
-                                    ));
-                                    return Err(io::Error::new(
-                                        ErrorKind::PermissionDenied,
-                                        "Connection limit exceeded",
-                                    ));
-                                }
-                            }
+            let request_id = request.id();
+            log_id!(trace, request_id, "Processing tunnel request");
+            let auth_info_result = request
+                .auth_info()
+                .map(|x| x.map(authentication::Source::into_owned));
+            let forwarder_auth = match (
+                auth_info_result.as_ref().cloned(),
+                authentication_policy,
+                context.authenticator.clone(),
+            ) {
+                (Ok(Some(source)), _, Some(authenticator)) => {
+                    match authenticator.authenticate(&source, &log_id) {
+                        Status::Pass => Some(source),
+                        Status::Reject => {
+                            let err = ConnectionError::Authentication(
+                                "Authentication failed".to_string(),
+                            );
+                            log_id!(debug, request_id, "{}", err);
+                            request.fail_request(err);
+                            continue;
                         }
                     }
                 }
+                (Ok(None), AuthenticationPolicy::Authenticated(x), Some(_)) => Some(x),
+                (Ok(x), policy, None) => x.or(match policy {
+                    AuthenticationPolicy::Default => None,
+                    AuthenticationPolicy::Authenticated(y) => Some(y),
+                }),
+                (Ok(None), AuthenticationPolicy::Default, Some(_)) => {
+                    let err = ConnectionError::Authentication(
+                        "Got request without authentication info on non-authenticated connection"
+                            .to_string(),
+                    );
+                    log_id!(debug, request_id, "{}", err);
+                    request.fail_request(err);
+                    continue;
+                }
+                (Err(e), ..) => {
+                    log_id!(debug, request_id, "Failed to get auth info: {}", e);
+                    request
+                        .fail_request(ConnectionError::Io(io::Error::new(e.kind(), e.to_string())));
+                    continue;
+                }
+            };
+
+            if pending.is_some() {
+                if let (Some(limiter), Some(source), Some(_)) = (
+                    context.connection_limiter.as_ref(),
+                    forwarder_auth.as_ref(),
+                    context.authenticator.as_ref(),
+                ) {
+                    let creds = match source {
+                        authentication::Source::ProxyBasic(s) | authentication::Source::Sni(s) => {
+                            s.as_ref()
+                        }
+                    };
+                    let Some(guard) = limiter.try_acquire(creds, protocol) else {
+                        request.fail_request(ConnectionError::Authentication(
+                            "Connection limit exceeded".to_string(),
+                        ));
+                        return Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            "Connection limit exceeded",
+                        ));
+                    };
+                    self.connection_guard = Some(guard);
+                }
+                pending = None;
             }
 
             tokio::spawn(async move {
@@ -235,52 +269,6 @@ impl Tunnel {
                         }
                     }
                 }
-
-                let request_id = request.id();
-                log_id!(trace, request_id, "Processing tunnel request");
-                let auth_info_result = request
-                    .auth_info()
-                    .map(|x| x.map(authentication::Source::into_owned));
-                let forwarder_auth = match (
-                    auth_info_result.as_ref().cloned(),
-                    authentication_policy,
-                    context.authenticator.clone(),
-                ) {
-                    (Ok(Some(source)), _, Some(authenticator)) => {
-                        match authenticator.authenticate(&source, &log_id) {
-                            Status::Pass => Some(source),
-                            Status::Reject => {
-                                let err = ConnectionError::Authentication(
-                                    "Authentication failed".to_string(),
-                                );
-                                log_id!(debug, request_id, "{}", err);
-                                request.fail_request(err);
-                                return;
-                            }
-                        }
-                    }
-                    (Ok(None), AuthenticationPolicy::Authenticated(x), Some(_)) => Some(x),
-                    (Ok(x), policy, None) => x.or(match policy {
-                        AuthenticationPolicy::Default => None,
-                        AuthenticationPolicy::Authenticated(y) => Some(y),
-                    }),
-                    (Ok(None), AuthenticationPolicy::Default, Some(_)) => {
-                        let err = ConnectionError::Authentication(
-                            "Got request without authentication info on non-authenticated connection".to_string()
-                        );
-                        log_id!(debug, request_id, "{}", err);
-                        request.fail_request(err);
-                        return;
-                    }
-                    (Err(e), ..) => {
-                        log_id!(debug, request_id, "Failed to get auth info: {}", e);
-                        request.fail_request(ConnectionError::Io(io::Error::new(
-                            e.kind(),
-                            e.to_string(),
-                        )));
-                        return;
-                    }
-                };
 
                 log_id!(
                     trace,

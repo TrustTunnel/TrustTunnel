@@ -17,6 +17,8 @@ use std::io;
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 const HEALTH_CHECK_AUTHORITY: &str = "_check";
 const UDP_AUTHORITY: &str = "_udp2";
@@ -34,6 +36,7 @@ pub(crate) struct HttpDownstream {
     codec: Box<dyn HttpCodec>,
     tls_domain: String,
     request_demux: HttpDemux,
+    services: JoinSet<()>,
 }
 
 struct TcpConnection {
@@ -68,6 +71,7 @@ struct PendingRequest {
 impl HttpDownstream {
     pub fn new(context: Arc<core::Context>, codec: Box<dyn HttpCodec>, tls_domain: String) -> Self {
         Self {
+            services: JoinSet::new(),
             request_demux: HttpDemux::new(context.settings.clone(), context.subscription.clone()),
             context,
             codec,
@@ -80,9 +84,26 @@ impl HttpDownstream {
 impl Downstream for HttpDownstream {
     async fn listen(
         &mut self,
+        auth_deadline: Option<Instant>,
     ) -> io::Result<Option<Box<dyn downstream::PendingMultiplexedRequest>>> {
         loop {
-            let stream = match self.codec.listen().await? {
+            let next = if let Some(deadline) = auth_deadline {
+                // Path-routed services share the tunnel codec and need it polled until they finish.
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        while self.services.join_next().await.is_some() {}
+                        if deadline > Instant::now() {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    } => return Err(ErrorKind::TimedOut.into()),
+                    stream = self.codec.listen() => stream?,
+                }
+            } else {
+                while self.services.try_join_next().is_some() {}
+                self.codec.listen().await?
+            };
+            let stream = match next {
                 None => return Ok(None),
                 Some(s) => s,
             };
@@ -145,7 +166,7 @@ impl Downstream for HttpDownstream {
                 }
                 net_utils::Channel::Speedtest => {
                     log_id!(trace, stream_id, "HTTP downstream: speedtest request");
-                    tokio::spawn(async move {
+                    self.services.spawn(async move {
                         http_speedtest_handler::listen(
                             context.shutdown.clone(),
                             Box::new(http_codec::stream_into_codec(stream, protocol)),
@@ -158,7 +179,7 @@ impl Downstream for HttpDownstream {
                 }
                 net_utils::Channel::ReverseProxy => {
                     log_id!(trace, stream_id, "HTTP downstream: reverse proxy request");
-                    tokio::spawn({
+                    self.services.spawn({
                         let sni = self.tls_domain.clone();
                         async move {
                             reverse_proxy::listen(

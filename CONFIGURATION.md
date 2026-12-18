@@ -13,6 +13,7 @@ This document describes all available configuration settings and configuration f
     - [Rules File (rules.toml)](#rules-file-rulestoml)
 - [Settings Reference](#settings-reference)
     - [Core Settings](#core-settings)
+    - [Connection Limits](#connection-limits)
     - [Listen Protocol Settings](#listen-protocol-settings)
     - [Forward Protocol Settings](#forward-protocol-settings)
     - [Reverse Proxy Settings](#reverse-proxy-settings)
@@ -156,6 +157,13 @@ credentials_file = "credentials.toml"
 
 # Path to rules file (optional)
 rules_file = "rules.toml"
+
+[connection_limits]
+max_connections = 4096
+max_pending_per_ip = 32
+max_quic_handshakes = 512
+max_quic_connections = 2048
+auth_timeout_secs = 15
 
 # Listen protocol settings
 [listen_protocols]
@@ -312,6 +320,31 @@ Ping and speedtest are matched only via their configured paths. Default paths ar
 `auth_failure_status_code` and `non_connect_auth_failure_status_code` accept `407`, `405`, `404`, or `403`.
 If `non_connect_auth_failure_status_code` is not set, it falls back to `auth_failure_status_code`.
 Warning: using a value other than `407` for `auth_failure_status_code` breaks proxy authentication in Chrome.
+
+### Connection Limits
+
+The optional `[connection_limits]` table in `vpn.toml` controls incoming
+connections. Each value must be a positive integer. Omitted keys use the
+defaults below. Restart the endpoint to apply changes.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `max_connections` | `4096` | Total TCP and QUIC connections, including authenticated sessions |
+| `max_pending_per_ip` | `32` | Connections awaiting authentication per source IP across both transports |
+| `max_quic_handshakes` | `512` | Concurrent QUIC handshakes |
+| `max_quic_connections` | `2048` | Established QUIC connections |
+| `auth_timeout_secs` | `15` | Seconds to authenticate a tunnel after the handshake |
+
+All applicable limits must have room for a new connection. For example, if
+many clients share a public IP, raise `max_pending_per_ip` to accommodate
+simultaneous reconnects. Successful SNI or request authentication releases
+the per-IP slot. With authentication disabled, the first valid tunnel request
+releases it. Dedicated service hosts retain the slot until disconnect.
+
+QUIC handshakes use `tls_handshake_timeout_secs`. Failed authentication
+attempts do not restart the authentication timer. Speed tests and reverse
+proxy requests routed by path can finish after the deadline while retaining
+the per-IP slot. The configured `client_listener_timeout_secs` still applies.
 
 ### Listen Protocol Settings
 

@@ -103,7 +103,10 @@ pub(crate) trait Downstream: Send {
     /// Returns `None` in case the listening finished gracefully and should not be continued,
     /// `Some` in case the downstream encountered the new authorization request which should be
     /// processed and listening should be continued.
-    async fn listen(&mut self) -> io::Result<Option<Box<dyn PendingMultiplexedRequest>>>;
+    async fn listen(
+        &mut self,
+        auth_deadline: Option<tokio::time::Instant>,
+    ) -> io::Result<Option<Box<dyn PendingMultiplexedRequest>>>;
 
     /// Shut down the downstream connection gracefully
     async fn graceful_shutdown(&mut self) -> io::Result<()>;

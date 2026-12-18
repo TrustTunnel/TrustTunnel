@@ -359,3 +359,37 @@ async fn path_h3_upload_client(
 
     conn.recv_response().await.status
 }
+
+#[tokio::test]
+async fn path_upload_outlives_auth_deadline_while_idle_tunnel_expires() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use trusttunnel::settings::ConnectionLimits;
+
+    let addr = common::make_endpoint_address();
+    let limits = ConnectionLimits {
+        auth_timeout_secs: 1,
+        ..Default::default()
+    };
+    let client = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let connect = || common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, None);
+        let mut idle = connect().await;
+        let mut upload = connect().await;
+        upload.write_all(b"POST /speed/upload.html HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        upload.write_all(b"cd").await.unwrap();
+        let mut status = [0; 12];
+        upload.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        match idle.read(&mut status).await {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => (),
+            result => panic!("Expected idle connection to close, got {result:?}"),
+        }
+    };
+    tokio::select! {
+        _ = common::run_endpoint_with_limits(&addr, limits) => unreachable!(),
+        _ = client => (),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => panic!("Timed out"),
+    }
+}

@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- [Security] The endpoint now limits concurrent TCP and QUIC connections and defaults to a 15-second tunnel authentication timeout. Adjust these limits in `[connection_limits]` in `vpn.toml`.
+
 - [Security] `h2` updated to 0.4.20, which includes the fix for [RUSTSEC-2026-0258](https://rustsec.org/advisories/RUSTSEC-2026-0258) (unbounded empty DATA frames, denial of service). `h2` 0.3 does not receive this fix.
 
 ## [1.3.2-rc.1] - 2026-11-26

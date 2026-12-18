@@ -1,3 +1,4 @@
+use crate::connection_limiter::{AdmissionLimiter, PendingGuard};
 use crate::http_codec::{RequestHeaders, ResponseHeaders};
 use crate::settings::Settings;
 use crate::tls_demultiplexer::TlsDemux;
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 const TOKEN_PREFIX_SIZE: usize = 16;
@@ -35,6 +36,9 @@ pub(crate) struct QuicMultiplexer {
     socket_rx: mpsc::Receiver<SocketMessage>,
     /// See [`QuicSocket.mux_tx`]
     mux_tx: Arc<std::sync::Mutex<mpsc::Sender<SocketMessage>>>,
+    admission: Arc<AdmissionLimiter>,
+    handshakes: Arc<Semaphore>,
+    established: Arc<Semaphore>,
     connections: HashMap<quiche::ConnectionId<'static>, Connection>,
     deadlines: HashMap<quiche::ConnectionId<'static>, Instant>,
     closest_deadline: Option<Instant>,
@@ -45,6 +49,7 @@ pub(crate) struct QuicMultiplexer {
 }
 
 pub(crate) struct QuicSocket {
+    pending: Option<PendingGuard>,
     /// Receives messages from [`EstablishedConnection.socket_tx`]
     conn_rx: tokio::sync::Mutex<mpsc::Receiver<MultiplexerMessage>>,
     /// Sends messages to [`QuicMultiplexer.socket_rx`]
@@ -82,18 +87,23 @@ enum MultiplexerMessage {
 
 /// Messages sent by [`QuicSocket`]s to [`QuicMultiplexer`]
 enum SocketMessage {
-    Close(quiche::ConnectionId<'static>),
+    SocketDropped,
     /// Tell the multiplexer to re-read [`quiche::Connection::timeout`] for this connection.
     RefreshDeadline(quiche::ConnectionId<'static>),
 }
 
 struct HandshakingConnection {
+    slot: OwnedSemaphorePermit,
+    _handshake: OwnedSemaphorePermit,
+    pending: PendingGuard,
+    deadline: Instant,
     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
     local_address: SocketAddr,
-    tls_connection_meta: tls_demultiplexer::ConnectionMeta,
 }
 
 struct EstablishedConnection {
+    _slot: OwnedSemaphorePermit,
+    _established: OwnedSemaphorePermit,
     /// Sends messages to [`QuicSocket.conn_rx`]
     socket_tx: mpsc::Sender<MultiplexerMessage>,
     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
@@ -135,6 +145,7 @@ impl QuicMultiplexer {
         socket: UdpSocket,
         tls_demux: Arc<std::sync::RwLock<TlsDemux>>,
         next_socket_id: Arc<AtomicU64>,
+        admission: Arc<AdmissionLimiter>,
     ) -> io::Result<Self> {
         let queue_cap = core_settings
             .listen_protocols
@@ -145,10 +156,17 @@ impl QuicMultiplexer {
         let (tx, rx) = mpsc::channel(queue_cap);
 
         Ok(Self {
-            core_settings,
             socket: Arc::new(socket),
             socket_rx: rx,
             mux_tx: Arc::new(std::sync::Mutex::new(tx)),
+            admission,
+            handshakes: Arc::new(Semaphore::new(
+                core_settings.connection_limits.max_quic_handshakes,
+            )),
+            established: Arc::new(Semaphore::new(
+                core_settings.connection_limits.max_quic_connections,
+            )),
+            core_settings,
             connections: Default::default(),
             deadlines: Default::default(),
             closest_deadline: None,
@@ -290,9 +308,7 @@ impl QuicMultiplexer {
                     quic_conn.close(false, QUIC_CONNECTION_CLOSE_CODE, e.to_string().as_bytes());
             }
 
-            if let Some(timeout) = quic_conn.timeout() {
-                self.update_connection_deadline(conn_id, timeout);
-            }
+            self.update_connection_deadline(conn_id, quic_conn.timeout());
 
             if let Err(e) = flush_pending_data(&mut quic_conn, &self.socket, &self.id) {
                 log_id!(debug, self.id, "Failed to flush QUIC connection: {}", e);
@@ -493,10 +509,16 @@ impl QuicMultiplexer {
     fn finalize_established_connection(
         &mut self,
         conn_id: &quiche::ConnectionId<'_>,
-        mut conn: HandshakingConnection,
+        conn: HandshakingConnection,
         peer: &SocketAddr,
     ) -> Result<QuicSocket, (io::Error, Arc<std::sync::Mutex<QuicConnection>>)> {
         let quic_conn = conn.quic_conn;
+        let Ok(established) = self.established.clone().try_acquire_owned() else {
+            return Err((
+                io::Error::other("QUIC connection limit exceeded"),
+                quic_conn,
+            ));
+        };
 
         let sni = quic_conn
             .lock()
@@ -505,20 +527,15 @@ impl QuicMultiplexer {
             .unwrap_or("")
             .to_string();
 
-        if !sni.is_empty() {
-            if let Ok(meta) = self.tls_demux.read().unwrap().select(
-                std::iter::once(tls_demultiplexer::Protocol::Http3.as_alpn().as_bytes()),
-                sni,
-            ) {
-                conn.tls_connection_meta = meta;
-            }
-        } else {
-            log_id!(
-                debug,
-                self.id,
-                "SNI is empty in finalize_established_connection, using bootstrap meta"
-            );
-        }
+        let tls_connection_meta = {
+            let demux = self.tls_demux.read().unwrap();
+            demux
+                .select(
+                    std::iter::once(tls_demultiplexer::Protocol::Http3.as_alpn().as_bytes()),
+                    sni,
+                )
+                .unwrap_or_else(|_| demux.get_quic_connection_bootstrap_meta())
+        };
 
         let h3_conn = {
             let mut quic = quic_conn.lock().unwrap();
@@ -551,12 +568,15 @@ impl QuicMultiplexer {
         self.connections.insert(
             conn_id.clone().into_owned(),
             Connection::Established(EstablishedConnection {
+                _slot: conn.slot,
+                _established: established,
                 socket_tx: tx,
                 quic_conn: quic_conn.clone(),
             }),
         );
 
         Ok(QuicSocket {
+            pending: Some(conn.pending),
             conn_rx: tokio::sync::Mutex::new(rx),
             mux_tx: self.mux_tx.clone(),
             peer: *peer,
@@ -569,7 +589,7 @@ impl QuicMultiplexer {
                 SOCKET_ID_FMT,
                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
             )),
-            tls_connection_meta: conn.tls_connection_meta,
+            tls_connection_meta,
             client_random: extracted_client_random,
         })
     }
@@ -595,26 +615,30 @@ impl QuicMultiplexer {
             utils::hex_dump(&header.scid)
         );
 
+        let handshake = self
+            .handshakes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| (io::Error::other("QUIC handshake limit exceeded"), None))?;
+        let (slot, pending) = self
+            .admission
+            .try_acquire(peer.ip())
+            .ok_or_else(|| (io::Error::other("Connection limit exceeded"), None))?;
+
         // Create QUIC connection - TLS callback will handle certificate selection automatically
         let quic_conn = self
             .accept_quic_connection(&header.dcid, Some(&odcid), peer, packet)
             .map_err(|e| (e, None))?;
 
-        // Get connection metadata after handshake (SNI will be available)
-        let tls_connection_meta = self
-            .tls_demux
-            .read()
-            .unwrap()
-            .get_quic_connection_bootstrap_meta();
-
-        log_id!(debug, self.id, "Bootstrap meta: {:?}", tls_connection_meta);
-
         let is_established = quic_conn.is_established() || quic_conn.is_in_early_data();
         let quic_conn = Arc::new(std::sync::Mutex::new(quic_conn));
         let conn = HandshakingConnection {
+            slot,
+            pending,
+            _handshake: handshake,
+            deadline: Instant::now() + self.core_settings.tls_handshake_timeout,
             quic_conn: quic_conn.clone(),
             local_address: self.core_settings.listen_address,
-            tls_connection_meta,
         };
 
         if is_established {
@@ -651,10 +675,21 @@ impl QuicMultiplexer {
     fn update_connection_deadline(
         &mut self,
         conn_id: quiche::ConnectionId<'static>,
-        duration: Duration,
+        duration: Option<Duration>,
     ) {
-        let deadline = Instant::now() + duration;
-        self.deadlines.insert(conn_id, deadline);
+        let timeout = duration.map(|d| Instant::now() + d);
+        let deadline = match self.connections.get(&conn_id) {
+            Some(Connection::Handshake(c)) => {
+                Some(timeout.map_or(c.deadline, |t| t.min(c.deadline)))
+            }
+            Some(Connection::Established(_)) => timeout,
+            None => return,
+        };
+        if let Some(deadline) = deadline {
+            self.deadlines.insert(conn_id, deadline);
+        } else {
+            self.deadlines.remove(&conn_id);
+        }
         self.closest_deadline = self.deadlines.values().min().copied();
     }
 
@@ -681,6 +716,10 @@ impl QuicMultiplexer {
                     );
                     continue;
                 }
+                Some(Connection::Handshake(conn)) if conn.deadline <= now => {
+                    self.connections.remove(&conn_id);
+                    continue;
+                }
                 Some(Connection::Handshake(conn)) => conn.quic_conn.clone(),
                 Some(Connection::Established(conn)) => conn.quic_conn.clone(),
             };
@@ -694,9 +733,7 @@ impl QuicMultiplexer {
                 quic_conn.timeout()
             };
 
-            if let Some(timeout) = new_timeout {
-                self.update_connection_deadline(conn_id, timeout);
-            }
+            self.update_connection_deadline(conn_id, new_timeout);
         }
 
         self.closest_deadline = self.deadlines.values().min().copied();
@@ -704,10 +741,7 @@ impl QuicMultiplexer {
 
     fn on_socket_message(&mut self, message: SocketMessage) -> io::Result<()> {
         match message {
-            SocketMessage::Close(conn_id) => {
-                self.connections.remove(&conn_id);
-                Ok(())
-            }
+            SocketMessage::SocketDropped => Ok(()),
             SocketMessage::RefreshDeadline(conn_id) => {
                 let quic_conn = match self.connections.get(&conn_id) {
                     Some(Connection::Handshake(c)) => c.quic_conn.clone(),
@@ -715,14 +749,7 @@ impl QuicMultiplexer {
                     None => return Ok(()),
                 };
                 let timeout = quic_conn.lock().unwrap().timeout();
-                match timeout {
-                    Some(d) => self.update_connection_deadline(conn_id, d),
-                    None => {
-                        if self.deadlines.remove(&conn_id).is_some() {
-                            self.closest_deadline = self.deadlines.values().min().copied();
-                        }
-                    }
-                }
+                self.update_connection_deadline(conn_id, timeout);
                 Ok(())
             }
         }
@@ -748,7 +775,9 @@ impl QuicMultiplexer {
             .iter()
             .filter(|(_, conn)| match conn {
                 Connection::Handshake(c) => c.quic_conn.lock().unwrap().is_closed(),
-                Connection::Established(c) => c.quic_conn.lock().unwrap().is_closed(),
+                Connection::Established(c) => {
+                    c.socket_tx.is_closed() || c.quic_conn.lock().unwrap().is_closed()
+                }
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -762,7 +791,28 @@ impl QuicMultiplexer {
     }
 }
 
+impl Drop for QuicSocket {
+    fn drop(&mut self) {
+        self.conn_rx.get_mut().close();
+        {
+            let mut conn = self.quic_conn.lock().unwrap();
+            if conn.close(true, 0, b"bye").is_ok() {
+                let _ = flush_pending_data(&mut conn, &self.udp_socket, &self.id);
+            }
+        }
+        let _ = self
+            .mux_tx
+            .lock()
+            .unwrap()
+            .try_send(SocketMessage::SocketDropped);
+    }
+}
+
 impl QuicSocket {
+    pub fn take_pending(&mut self) -> PendingGuard {
+        self.pending.take().unwrap()
+    }
+
     pub fn id(&self) -> log_utils::IdChain<u64> {
         self.id.clone()
     }
@@ -978,11 +1028,6 @@ impl QuicSocket {
 
             let quic_conn = self.quic_conn.lock().unwrap();
             if quic_conn.is_closed() {
-                let _ = self
-                    .mux_tx
-                    .lock()
-                    .unwrap()
-                    .try_send(SocketMessage::Close(quic_conn.source_id().into_owned()));
                 return Err(io::Error::from(ErrorKind::UnexpectedEof));
             }
 

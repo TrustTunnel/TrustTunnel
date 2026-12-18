@@ -9,6 +9,11 @@ use trusttunnel::utils::{IterJoin, ToTomlComment};
 
 pub fn compose_document(settings: &Settings, credentials_path: &str, rules_path: &str) -> String {
     once(compose_main_table(settings, credentials_path, rules_path))
+        .chain(once(format!(
+            "# {}\n[connection_limits]\n{}",
+            Settings::doc_connection_limits(),
+            toml::to_string(settings.get_connection_limits()).unwrap()
+        )))
         .chain(once(compose_forward_protocol_table(
             settings.get_forward_protocol(),
         )))
@@ -174,5 +179,38 @@ fn compose_metrics_table(settings: Option<&MetricsSettings>) -> String {
             doc.to_string()
         }
         None => template_settings::METRICS_TABLE.to_toml_comment(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trusttunnel::settings::ConnectionLimits;
+
+    #[test]
+    fn compose_preserves_connection_limits() {
+        let limits = ConnectionLimits {
+            max_connections: 8000,
+            ..Default::default()
+        };
+        let settings = Settings::builder()
+            .listen_address("127.0.0.1:8443")
+            .unwrap()
+            .listen_protocols(ListenProtocolSettings {
+                http1: Some(Http1Settings::builder().build()),
+                ..Default::default()
+            })
+            .connection_limits(limits.clone())
+            .build()
+            .unwrap();
+        let doc = compose_document(&settings, "credentials.toml", "rules.toml");
+        let parsed: toml::Value = toml::from_str(&doc).unwrap();
+        assert_eq!(
+            parsed["connection_limits"]
+                .clone()
+                .try_into::<ConnectionLimits>()
+                .unwrap(),
+            limits
+        );
     }
 }

@@ -256,7 +256,15 @@ tBkmxjMw8cFLCP9o7W7QSb9XIqfCyg4dX4Fl9l1fDNX/xK2c3dlDJv6Spi1IMdFY
 ";
 
 pub async fn run_endpoint(listen_address: &SocketAddr) {
+    run_endpoint_with_limits(listen_address, Default::default()).await;
+}
+
+pub async fn run_endpoint_with_limits(
+    listen_address: &SocketAddr,
+    limits: trusttunnel::settings::ConnectionLimits,
+) {
     let settings = Settings::builder()
+        .connection_limits(limits)
         .listen_address(listen_address)
         .unwrap()
         .listen_protocols(ListenProtocolSettings {

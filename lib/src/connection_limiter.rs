@@ -1,9 +1,65 @@
 use crate::authentication::registry_based::Client;
+use crate::settings::ConnectionLimits;
 use crate::tls_demultiplexer::Protocol;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
 use base64::Engine;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(crate) struct AdmissionLimiter {
+    slots: Arc<Semaphore>,
+    max_pending_per_ip: usize,
+    pending: Mutex<HashMap<IpAddr, usize>>,
+}
+
+pub(crate) struct PendingGuard {
+    limiter: Arc<AdmissionLimiter>,
+    ip: IpAddr,
+}
+
+impl AdmissionLimiter {
+    pub fn new(limits: &ConnectionLimits) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limits.max_connections)),
+            max_pending_per_ip: limits.max_pending_per_ip,
+            pending: Mutex::default(),
+        }
+    }
+
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        ip: IpAddr,
+    ) -> Option<(OwnedSemaphorePermit, PendingGuard)> {
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        let ip = crate::net_utils::unmap_ipv6(ip);
+        let mut pending = self.pending.lock().unwrap();
+        let count = pending.entry(ip).or_default();
+        if *count >= self.max_pending_per_ip {
+            return None;
+        }
+        *count += 1;
+        Some((
+            slot,
+            PendingGuard {
+                limiter: self.clone(),
+                ip,
+            },
+        ))
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut pending = self.limiter.pending.lock().unwrap();
+        let count = pending.get_mut(&self.ip).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            pending.remove(&self.ip);
+        }
+    }
+}
 
 struct ClientEntry {
     max_http2: Option<u32>,
@@ -124,6 +180,50 @@ impl ConnectionLimiter {
 mod tests {
     use super::*;
     use crate::authentication::registry_based::Client;
+
+    #[test]
+    fn pending_limit_is_shared_by_mapped_addresses_and_released_independently() {
+        let limits = ConnectionLimits {
+            max_pending_per_ip: 2,
+            max_connections: 3,
+            ..Default::default()
+        };
+        let limiter = Arc::new(AdmissionLimiter::new(&limits));
+        let ip = "192.0.2.1".parse().unwrap();
+        let mut connections: Vec<_> = (0..limits.max_pending_per_ip)
+            .map(|_| limiter.try_acquire(ip).unwrap())
+            .collect();
+        assert!(limiter
+            .try_acquire("::ffff:192.0.2.1".parse().unwrap())
+            .is_none());
+        assert!(limiter
+            .try_acquire("2001:db8::1".parse().unwrap())
+            .is_some());
+        let (slot, pending) = connections.pop().unwrap();
+        drop(pending);
+        assert!(limiter.try_acquire(ip).is_some());
+        assert_eq!(
+            limiter.slots.available_permits(),
+            limits.max_connections - limits.max_pending_per_ip
+        );
+        drop((connections, slot));
+        assert!(limiter.pending.lock().unwrap().is_empty());
+        assert_eq!(limiter.slots.available_permits(), limits.max_connections);
+    }
+
+    #[test]
+    fn global_limit_survives_authentication() {
+        let limiter = Arc::new(AdmissionLimiter::new(&ConnectionLimits {
+            max_connections: 1,
+            ..Default::default()
+        }));
+        let (slot, pending) = limiter.try_acquire("192.0.2.1".parse().unwrap()).unwrap();
+        drop(pending);
+        let other = "192.0.2.2".parse().unwrap();
+        assert!(limiter.try_acquire(other).is_none());
+        drop(slot);
+        assert!(limiter.try_acquire(other).is_some());
+    }
 
     fn make_client(username: &str, password: &str) -> Client {
         Client {
