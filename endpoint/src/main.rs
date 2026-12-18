@@ -1314,6 +1314,76 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file.path).unwrap(), invalid);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn append_allow_rule_updates_existing_file_in_a_read_only_directory() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        let file = RulesFile {
+            path: dir.path().join("rules.toml"),
+            create: false,
+        };
+        let original = "[[rule]]\naction = \"deny\"\n";
+        std::fs::write(&target, original).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &file.path).unwrap();
+        let mut reader = std::fs::File::open(&target).unwrap();
+        let metadata = reader.metadata().unwrap();
+
+        let dir_permissions = std::fs::metadata(dir.path()).unwrap().permissions();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = append_allow_rule(&file, "abcd/fff0");
+        std::fs::set_permissions(dir.path(), dir_permissions).unwrap();
+        result.unwrap();
+
+        let mut updated = String::new();
+        reader.read_to_string(&mut updated).unwrap();
+        assert!(file.path.is_symlink());
+        assert_eq!(updated, std::fs::read_to_string(&file.path).unwrap());
+        assert!(updated.contains("abcd/fff0"));
+        assert!(updated.contains(original));
+        let updated_metadata = std::fs::metadata(&target).unwrap();
+        assert_eq!(updated_metadata.ino(), metadata.ino());
+        assert_eq!(
+            updated_metadata.permissions().mode(),
+            metadata.permissions().mode()
+        );
+        assert_eq!(updated_metadata.uid(), metadata.uid());
+        assert_eq!(updated_metadata.gid(), metadata.gid());
+    }
+
+    #[test]
+    fn append_allow_rule_preserves_concurrent_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RulesFile {
+            path: dir.path().join("rules.toml"),
+            create: false,
+        };
+        std::fs::write(&file.path, "[[rule]]\naction = \"deny\"\n").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for prefix in ["abcd/fff0", "beef/fff0"] {
+                let file = &file;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    append_allow_rule(file, prefix).unwrap();
+                });
+            }
+        });
+        let updated = std::fs::read_to_string(&file.path).unwrap();
+        let config: trusttunnel::rules::RulesConfig = toml::from_str(&updated).unwrap();
+        assert_eq!(config.rule.len(), 3);
+        for prefix in ["abcd/fff0", "beef/fff0"] {
+            assert!(config.rule[..2]
+                .iter()
+                .any(|rule| rule.client_random_prefix.as_deref() == Some(prefix)));
+        }
+        assert_eq!(config.rule[2].action, trusttunnel::rules::RuleAction::Deny);
+    }
+
     #[test]
     fn read_tls_hosts_settings_parses_valid_file() {
         let cert = std::env::temp_dir().join("trusttunnel_read_tls_hosts_cert.pem");

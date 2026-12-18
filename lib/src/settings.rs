@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
-use std::io;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
@@ -1697,9 +1697,16 @@ where
 {
     let path = deserialize_file_path(deserializer)?;
 
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e))
-    })?;
+    let content = std::fs::File::open(&path)
+        .and_then(|mut file| {
+            file.lock_shared()?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            Ok(content)
+        })
+        .map_err(|e| {
+            serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e))
+        })?;
 
     let rules_config: rules::RulesConfig = toml_edit::de::from_str(&content).map_err(|e| {
         serde::de::Error::custom(format!(
@@ -1989,6 +1996,44 @@ action = "deny"
         assert_eq!(rules[1].action, rules::RuleAction::Allow);
         assert_eq!(rules[3].action, rules::RuleAction::Deny);
         assert_eq!(rules[4].action, rules::RuleAction::Deny);
+    }
+
+    #[test]
+    fn rules_file_loading_waits_for_exclusive_writer() {
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        let (_dir, path) = write_rules_file("[[rule]]\naction = \"deny\"\n");
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.lock().unwrap();
+        writer.set_len(0).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let settings = parse_settings_with_rules(&path).unwrap();
+            let engine = settings.get_rules_engine().as_ref().unwrap();
+            let actions: Vec<_> = engine
+                .config()
+                .rule
+                .iter()
+                .map(|rule| rule.action.clone())
+                .collect();
+            loaded_tx.send(actions).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let premature = loaded_rx.recv_timeout(Duration::from_millis(100));
+
+        writer.write_all(b"[[rule]]\naction = \"deny\"\n").unwrap();
+        drop(writer);
+
+        assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(
+            loaded_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            vec![rules::RuleAction::Deny]
+        );
+        reader.join().unwrap();
     }
 
     #[test]

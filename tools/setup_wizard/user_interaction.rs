@@ -101,9 +101,9 @@ pub fn ask_for_password(message: &str) -> String {
 }
 
 /// Check if a file exists and if it does, ask if one wants to overwrite it
-pub fn checked_overwrite(path: &str, message: &str) -> bool {
+pub fn checked_overwrite(path: impl AsRef<Path>, message: &str) -> bool {
     crate::get_mode() == Mode::NonInteractive
-        || !fs::metadata(Path::new(&path))
+        || !fs::metadata(path)
             .as_ref()
             .map(fs::Metadata::is_file)
             .unwrap_or_default()

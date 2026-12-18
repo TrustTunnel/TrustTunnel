@@ -287,6 +287,10 @@ If `rules_file` is set in `vpn.toml`, the file must be readable and contain vali
 rules; otherwise the endpoint fails to start instead of allowing all connections.
 The endpoint CLI resolves relative `rules_file` paths from the directory containing
 `vpn.toml`. Use an absolute path for rules stored elsewhere.
+The setup wizard places the default `rules.toml` beside `vpn.toml` and writes a
+relative reference. Prefix generation uses an exclusive file lock to update
+existing rules files in place. Creating a new rules file requires write access
+to its parent directory.
 If `rules_file` is not set, filtering is disabled and all connections are allowed.
 An empty or comments-only rules file is valid and allows all connections by
 default.

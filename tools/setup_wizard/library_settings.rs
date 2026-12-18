@@ -3,6 +3,7 @@ use crate::user_interaction::{
 };
 use crate::Mode;
 use std::fs;
+use std::path::Path;
 use toml_edit::{ArrayOfTables, Item, Key, Table};
 use trusttunnel::authentication::registry_based::Client;
 use trusttunnel::settings::{
@@ -15,7 +16,6 @@ pub const DEFAULT_RULES_PATH: &str = "rules.toml";
 pub struct Built {
     pub settings: Settings,
     pub credentials_path: String,
-    pub rules_path: String,
 }
 
 pub fn build() -> Built {
@@ -50,7 +50,6 @@ pub fn build() -> Built {
             .build()
             .expect("Couldn't build the library settings"),
         credentials_path,
-        rules_path: build_rules(),
     }
 }
 
@@ -116,24 +115,35 @@ fn read_credentials_file(path: &str) -> Option<Vec<Client>> {
     )
 }
 
-fn build_rules() -> String {
+pub fn build_rules(settings_dir: &Path) -> String {
+    let default_path = settings_dir.join(DEFAULT_RULES_PATH);
     if crate::get_mode() != Mode::NonInteractive
-        && check_file_exists(".", DEFAULT_RULES_PATH)
+        && default_path.is_file()
         && ask_for_agreement(&format!(
-            "Reuse the existing rules file: {DEFAULT_RULES_PATH}?"
+            "Reuse the existing rules file: {}?",
+            default_path.display()
         ))
     {
         DEFAULT_RULES_PATH.into()
     } else {
-        let path =
-            ask_for_input::<String>("Path to the rules file", Some(DEFAULT_RULES_PATH.into()));
+        let path = ask_for_input::<String>(
+            &format!(
+                "Path to the rules file (relative to {})",
+                settings_dir.display()
+            ),
+            Some(DEFAULT_RULES_PATH.into()),
+        );
+        let resolved_path = settings_dir.join(&path);
 
-        if checked_overwrite(&path, "Overwrite the existing rules file?") {
+        if checked_overwrite(&resolved_path, "Overwrite the existing rules file?") {
             println!("Let's create connection filtering rules");
             let rules_config = crate::rules_settings::build();
             let rules_content = generate_rules_toml_content(&rules_config);
-            fs::write(&path, rules_content).expect("Couldn't write the rules into a file");
-            println!("The rules configuration is written to the file: {}", path);
+            fs::write(&resolved_path, rules_content).expect("Couldn't write the rules into a file");
+            println!(
+                "The rules configuration is written to the file: {}",
+                resolved_path.display()
+            );
         }
 
         path

@@ -86,13 +86,22 @@ fn setup_wizard_noninteractive_generates_configs() {
 }
 
 #[test]
-fn setup_wizard_with_nested_settings_references_the_generated_rules_file() {
+fn setup_wizard_with_nested_settings_can_be_relocated() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("config")).unwrap();
-    run_setup_wizard(dir.path(), "config/vpn.toml");
+    let original = dir.path().join("original");
+    std::fs::create_dir_all(original.join("config")).unwrap();
+    run_setup_wizard(&original, "config/vpn.toml");
+    assert!(original.join("config/rules.toml").is_file());
+    assert!(!original.join("rules.toml").exists());
+    let settings = std::fs::read_to_string(original.join("config/vpn.toml")).unwrap();
+    let settings: toml::Value = toml::from_str(&settings).unwrap();
+    assert_eq!(settings["rules_file"].as_str(), Some("rules.toml"));
+
+    let moved = dir.path().join("moved");
+    std::fs::rename(&original, &moved).unwrap();
 
     let output = endpoint()
-        .current_dir(dir.path())
+        .current_dir(&moved)
         .args([
             "config/vpn.toml",
             "hosts.toml",
