@@ -342,9 +342,13 @@ the per-IP slot. With authentication disabled, the first valid tunnel request
 releases it. Dedicated service hosts retain the slot until disconnect.
 
 QUIC handshakes use `tls_handshake_timeout_secs`. Failed authentication
-attempts do not restart the authentication timer. Speed tests and reverse
-proxy requests routed by path can finish after the deadline while retaining
-the per-IP slot. The configured `client_listener_timeout_secs` still applies.
+attempts do not restart either timer. After `auth_timeout_secs`, the endpoint
+stops accepting new requests on an unauthenticated tunnel. Ping, speed test,
+reverse proxy and subscription requests already running on that tunnel can
+finish while retaining the per-IP slot. New streams receive HTTP 503 while
+the connection drains. Before authentication, `client_listener_timeout_secs`
+bounds the entire session after the handshake, including this drain period.
+After authentication, it acts as the normal idle timeout.
 
 ### Listen Protocol Settings
 

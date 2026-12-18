@@ -101,7 +101,7 @@ async fn listen_inner(
     }
 }
 
-async fn handle_stream(
+pub(crate) async fn handle_stream(
     context: Arc<core::Context>,
     stream: Box<dyn http_codec::Stream>,
     protocol: Protocol,

@@ -18,6 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
+fn listener_timeout(pending_since: Option<Instant>, idle: Duration, now: Instant) -> Duration {
+    match pending_since {
+        Some(start) => idle.saturating_sub(now.duration_since(start)),
+        None => idle,
+    }
+}
+
 /// Extract the username from base64-encoded `username:password` credentials.
 fn decode_username(creds: &str) -> Option<String> {
     BASE64_ENGINE
@@ -137,12 +144,14 @@ impl Tunnel {
                 .auth_timeout_secs
                 .into(),
         );
-        let auth_deadline = Instant::now() + auth_timeout.min(idle_timeout);
+        let started = Instant::now();
         loop {
             log_id!(trace, self.id, "Tunnel waiting for request");
-            let deadline = pending.as_ref().map(|_| auth_deadline);
+            let pending_since = pending.as_ref().map(|_| started);
+            let deadline = pending_since.map(|start| start + auth_timeout.min(idle_timeout));
+            let timeout = listener_timeout(pending_since, idle_timeout, Instant::now());
             let request =
-                match tokio::time::timeout(idle_timeout, self.downstream.listen(deadline)).await {
+                match tokio::time::timeout(timeout, self.downstream.listen(deadline)).await {
                     Ok(Ok(None)) => {
                         log_id!(debug, self.id, "Tunnel closed gracefully");
                         return Ok(());
@@ -571,5 +580,26 @@ impl Tunnel {
                 ConnectionError::Io(e),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_authenticated_requests_renew_the_listener_timeout() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(30);
+        let later = start + Duration::from_secs(20);
+        assert_eq!(
+            listener_timeout(Some(start), idle, later),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            listener_timeout(Some(start), idle, later + idle),
+            Duration::ZERO
+        );
+        assert_eq!(listener_timeout(None, idle, later), idle);
     }
 }

@@ -338,7 +338,11 @@ pub struct Http3Session {
 }
 
 impl Http3Session {
-    pub async fn connect(peer: &SocketAddr, server_name: &str, alpn: Option<&[u8]>) -> Self {
+    pub async fn begin_handshake(
+        peer: &SocketAddr,
+        server_name: &str,
+        alpn: Option<&[u8]>,
+    ) -> (UdpSocket, quiche::Connection) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
         let mut scid = [0; quiche::MAX_CONN_ID_LEN];
@@ -386,12 +390,31 @@ impl Http3Session {
             }
 
             Self::read_out_socket(&socket, &mut quic_conn);
-            Self::flush_quic_data(&socket, &mut quic_conn);
+            if !quic_conn.is_established() {
+                Self::flush_quic_data(&socket, &mut quic_conn);
+            }
 
             if quic_conn.is_closed() {
                 panic!("Closed");
             }
         }
+
+        // The server still needs the client's final handshake flight.
+        (socket, quic_conn)
+    }
+
+    pub async fn wait_for_close(&mut self) -> &quiche::ConnectionError {
+        while self.quic_conn.peer_error().is_none() {
+            self.socket.readable().await.unwrap();
+            Self::read_out_socket(&self.socket, &mut self.quic_conn);
+            Self::flush_quic_data(&self.socket, &mut self.quic_conn);
+        }
+        self.quic_conn.peer_error().unwrap()
+    }
+
+    pub async fn connect(peer: &SocketAddr, server_name: &str, alpn: Option<&[u8]>) -> Self {
+        let (socket, mut quic_conn) = Self::begin_handshake(peer, server_name, alpn).await;
+        Self::flush_quic_data(&socket, &mut quic_conn);
 
         let h3_conn =
             h3::Connection::with_transport(&mut quic_conn, &h3::Config::new().unwrap()).unwrap();

@@ -4,9 +4,9 @@ use crate::net_utils::TcpDestination;
 use crate::tls_demultiplexer::Protocol;
 use crate::{
     authentication, core, datagram_pipe, downstream, http_codec, http_datagram_codec,
-    http_demultiplexer, http_forwarded_stream, http_icmp_codec, http_ping_handler,
-    http_speedtest_handler, http_subscription_handler, http_udp_codec, log_id, log_utils,
-    net_utils, pipe, reverse_proxy, tunnel,
+    http_demultiplexer, http_forwarded_stream, http_icmp_codec, http_speedtest_handler,
+    http_subscription_handler, http_udp_codec, log_id, log_utils, net_utils, pipe, reverse_proxy,
+    tunnel,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -18,8 +18,9 @@ use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::task::JoinSet;
-use tokio::time::Instant;
+use tokio::time::{sleep_until, Duration, Instant};
 
+const SERVICE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const HEALTH_CHECK_AUTHORITY: &str = "_check";
 const UDP_AUTHORITY: &str = "_udp2";
 const ICMP_AUTHORITY: &str = "_icmp";
@@ -36,7 +37,8 @@ pub(crate) struct HttpDownstream {
     codec: Box<dyn HttpCodec>,
     tls_domain: String,
     request_demux: HttpDemux,
-    services: JoinSet<()>,
+    services: JoinSet<Instant>,
+    flush_until: Instant,
 }
 
 struct TcpConnection {
@@ -72,10 +74,66 @@ impl HttpDownstream {
     pub fn new(context: Arc<core::Context>, codec: Box<dyn HttpCodec>, tls_domain: String) -> Self {
         Self {
             services: JoinSet::new(),
+            flush_until: Instant::now(),
             request_demux: HttpDemux::new(context.settings.clone(), context.subscription.clone()),
             context,
             codec,
             tls_domain,
+        }
+    }
+
+    fn spawn_service(&mut self, service: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.services.spawn(async move {
+            service.await;
+            // The codec may still have queued response data and FINs.
+            Instant::now() + SERVICE_FLUSH_TIMEOUT
+        });
+    }
+
+    async fn next_stream(
+        &mut self,
+        auth_deadline: Option<Instant>,
+    ) -> io::Result<Option<Box<dyn http_codec::Stream>>> {
+        while let Some(result) = self.services.try_join_next() {
+            if let Ok(until) = result {
+                self.flush_until = self.flush_until.max(until);
+            }
+        }
+        let Some(deadline) = auth_deadline else {
+            return self.codec.listen().await;
+        };
+
+        // Keep polling the same codec future across the deadline. Cancelling it can
+        // discard a partially written response or leave a service waiting for data.
+        let drive = async {
+            while let Some(stream) = self.codec.listen().await? {
+                if Instant::now() < deadline {
+                    return Ok(Some(stream));
+                }
+                let _ = stream
+                    .split()
+                    .1
+                    .send_bad_response(StatusCode::SERVICE_UNAVAILABLE, vec![]);
+                tokio::task::yield_now().await;
+            }
+            Ok(None)
+        };
+        let expire = async {
+            sleep_until(deadline).await;
+            let mut flush_until = self.flush_until;
+            while let Some(result) = self.services.join_next().await {
+                if let Ok(until) = result {
+                    flush_until = flush_until.max(until);
+                }
+            }
+            if flush_until > Instant::now() {
+                sleep_until(flush_until).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = expire => Err(ErrorKind::TimedOut.into()),
+            result = drive => result,
         }
     }
 }
@@ -87,23 +145,7 @@ impl Downstream for HttpDownstream {
         auth_deadline: Option<Instant>,
     ) -> io::Result<Option<Box<dyn downstream::PendingMultiplexedRequest>>> {
         loop {
-            let next = if let Some(deadline) = auth_deadline {
-                // Path-routed services share the tunnel codec and need it polled until they finish.
-                tokio::select! {
-                    biased;
-                    _ = async {
-                        while self.services.join_next().await.is_some() {}
-                        if deadline > Instant::now() {
-                            tokio::time::sleep_until(deadline).await;
-                        }
-                    } => return Err(ErrorKind::TimedOut.into()),
-                    stream = self.codec.listen() => stream?,
-                }
-            } else {
-                while self.services.try_join_next().is_some() {}
-                self.codec.listen().await?
-            };
-            let stream = match next {
+            let stream = match self.next_stream(auth_deadline).await? {
                 None => return Ok(None),
                 Some(s) => s,
             };
@@ -153,58 +195,44 @@ impl Downstream for HttpDownstream {
                     })));
                 }
                 net_utils::Channel::Ping => {
-                    log_id!(trace, stream_id, "HTTP downstream: ping request");
-                    tokio::spawn(async move {
-                        http_ping_handler::listen(
-                            context.shutdown.clone(),
-                            Box::new(http_codec::stream_into_codec(stream, protocol)),
-                            context.settings.tls_handshake_timeout,
-                            stream_id,
-                        )
-                        .await
+                    self.spawn_service(async move {
+                        if let Err(e) = stream.split().1.send_ok_response(true) {
+                            log_id!(debug, stream_id, "Failed to send ping response: {}", e);
+                        }
                     });
                 }
                 net_utils::Channel::Speedtest => {
-                    log_id!(trace, stream_id, "HTTP downstream: speedtest request");
-                    self.services.spawn(async move {
-                        http_speedtest_handler::listen(
-                            context.shutdown.clone(),
-                            Box::new(http_codec::stream_into_codec(stream, protocol)),
-                            context.settings.tls_handshake_timeout,
-                            context.settings.speedtest_path.clone(),
-                            stream_id,
+                    self.spawn_service(async move {
+                        http_speedtest_handler::handle_stream(
+                            stream,
+                            context.settings.speedtest_path.as_deref(),
                         )
-                        .await
+                        .await;
                     });
                 }
                 net_utils::Channel::ReverseProxy => {
-                    log_id!(trace, stream_id, "HTTP downstream: reverse proxy request");
-                    self.services.spawn({
-                        let sni = self.tls_domain.clone();
-                        async move {
-                            reverse_proxy::listen(
-                                context,
-                                Box::new(http_codec::stream_into_codec(stream, protocol)),
-                                sni,
-                                stream_id,
-                            )
-                            .await
+                    let sni = self.tls_domain.clone();
+                    self.spawn_service(async move {
+                        if let Err(e) =
+                            reverse_proxy::handle_stream(context, stream, protocol, sni, &stream_id)
+                                .await
+                        {
+                            log_id!(debug, stream_id, "Reverse proxy request failed: {}", e);
                         }
                     });
                 }
                 net_utils::Channel::Subscription => {
-                    log_id!(trace, stream_id, "HTTP downstream: subscription request");
-                    tokio::spawn({
-                        let sni = self.tls_domain.clone();
-                        async move {
-                            http_subscription_handler::listen(
-                                context.clone(),
-                                Box::new(http_codec::stream_into_codec(stream, protocol)),
-                                Some(sni),
-                                context.settings.tls_handshake_timeout,
-                                stream_id,
-                            )
-                            .await
+                    let sni = self.tls_domain.clone();
+                    self.spawn_service(async move {
+                        if let Err(e) = http_subscription_handler::handle_stream(
+                            context,
+                            stream,
+                            Some(sni),
+                            &stream_id,
+                        )
+                        .await
+                        {
+                            log_id!(debug, stream_id, "Subscription request failed: {}", e);
                         }
                     });
                 }

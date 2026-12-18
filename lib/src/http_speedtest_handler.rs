@@ -59,41 +59,13 @@ async fn listen_inner(
     loop {
         match tokio::time::timeout(timeout, codec.listen()).await {
             Ok(Ok(Some(x))) => {
-                let request_headers = x.request().request();
-                log_id!(trace, x.id(), "Received request: {:?}", request_headers);
-                match prepare_speedtest(request_headers, base_path) {
-                    Ok(Speedtest::Download(n)) => {
-                        manager.running_tests_num.fetch_add(1, Ordering::AcqRel);
-                        tokio::spawn({
-                            let manager = manager.clone();
-                            async move {
-                                run_download_test(x, n).await;
-                                manager.running_tests_num.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        });
-                    }
-                    Ok(Speedtest::Upload(n)) => {
-                        tokio::spawn({
-                            manager.running_tests_num.fetch_add(1, Ordering::AcqRel);
-                            let manager = manager.clone();
-                            async move {
-                                run_upload_test(x, n).await;
-                                manager.running_tests_num.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        });
-                    }
-                    Err(description) => {
-                        let log_id = x.id();
-                        log_id!(debug, log_id, "Invalid request: {}", description);
-                        if let Err(e) = x
-                            .split()
-                            .1
-                            .send_bad_response(http::StatusCode::BAD_REQUEST, Default::default())
-                        {
-                            log_id!(debug, log_id, "Failed to send bad response: {}", e);
-                        }
-                    }
-                }
+                let manager = manager.clone();
+                let base_path = base_path.map(str::to_owned);
+                manager.running_tests_num.fetch_add(1, Ordering::AcqRel);
+                tokio::spawn(async move {
+                    handle_stream(x, base_path.as_deref()).await;
+                    manager.running_tests_num.fetch_sub(1, Ordering::AcqRel);
+                });
             }
             Ok(Ok(None)) => {
                 log_id!(trace, log_id, "Connection closed");
@@ -118,6 +90,24 @@ async fn listen_inner(
                     log_id!(debug, log_id, "Failed to shut down session: {}", e);
                 }
                 break;
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_stream(stream: Box<dyn http_codec::Stream>, base_path: Option<&str>) {
+    match prepare_speedtest(stream.request().request(), base_path) {
+        Ok(Speedtest::Download(n)) => run_download_test(stream, n).await,
+        Ok(Speedtest::Upload(n)) => run_upload_test(stream, n).await,
+        Err(description) => {
+            let log_id = stream.id();
+            log_id!(debug, log_id, "Invalid request: {}", description);
+            if let Err(e) = stream
+                .split()
+                .1
+                .send_bad_response(http::StatusCode::BAD_REQUEST, Default::default())
+            {
+                log_id!(debug, log_id, "Failed to send bad response: {}", e);
             }
         }
     }

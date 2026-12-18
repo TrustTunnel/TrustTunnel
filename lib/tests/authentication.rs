@@ -11,12 +11,179 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use trusttunnel::authentication;
 use trusttunnel::settings::{
-    ForwardProtocolSettings, Http1Settings, ListenProtocolSettings, Settings,
-    Socks5ForwarderSettings, TlsHostInfo, TlsHostsSettings,
+    ConnectionLimits, ForwardProtocolSettings, Http1Settings, Http2Settings,
+    ListenProtocolSettings, QuicSettings, Settings, Socks5ForwarderSettings, TlsHostInfo,
+    TlsHostsSettings,
 };
 
 #[allow(dead_code)]
 mod common;
+
+async fn run_limited_endpoint(addr: &SocketAddr, limits: ConnectionLimits) {
+    let settings = Settings::builder()
+        .listen_address(addr)
+        .unwrap()
+        .listen_protocols(ListenProtocolSettings {
+            http1: Some(Http1Settings::builder().build()),
+            http2: Some(Http2Settings::builder().build()),
+            quic: Some(QuicSettings::builder().build()),
+        })
+        .connection_limits(limits)
+        .tls_handshake_timeout(Duration::from_secs(2))
+        .client_listener_timeout(Duration::from_secs(5))
+        .speedtest_enable(true)
+        .speedtest_path("/speed")
+        .ping_enable(true)
+        .ping_path("/ping")
+        .clients(vec![authentication::registry_based::Client {
+            username: "a".into(),
+            password: "b".into(),
+            max_http2_conns: None,
+            max_http3_conns: None,
+        }])
+        .build()
+        .unwrap();
+    let cert = common::make_cert_key_file();
+    let hosts = TlsHostsSettings::builder()
+        .main_hosts(vec![common::make_tls_host_info(
+            common::MAIN_DOMAIN_NAME,
+            cert.path.to_str().unwrap(),
+        )])
+        .build()
+        .unwrap();
+    common::run_endpoint_with_settings(settings, hosts).await;
+}
+
+async fn quic_ping(addr: &SocketAddr) -> common::Http3Session {
+    let mut session = common::Http3Session::connect(addr, common::MAIN_DOMAIN_NAME, None).await;
+    session
+        .send_request(
+            Request::get("https://localhost/ping")
+                .body(common::EmptyBody::new())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(session.recv_response().await.status, http::StatusCode::OK);
+    session
+}
+
+#[tokio::test]
+async fn incomplete_quic_handshake_releases_all_limits_on_timeout() {
+    let addr = common::make_endpoint_address();
+    let limits = ConnectionLimits {
+        max_quic_handshakes: 1,
+        max_connections: 2,
+        max_pending_per_ip: 2,
+        ..Default::default()
+    };
+    let client = async {
+        let _incomplete =
+            common::Http3Session::begin_handshake(&addr, common::MAIN_DOMAIN_NAME, None).await;
+        let another = common::Http3Session::begin_handshake(&addr, common::MAIN_DOMAIN_NAME, None);
+        assert!(tokio::time::timeout(Duration::from_millis(600), another)
+            .await
+            .is_err());
+        let connect =
+            || common::try_establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, None);
+        let _held = connect().await.unwrap();
+        assert!(connect().await.is_err());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        quic_ping(&addr).await;
+    };
+    tokio::select! {
+        _ = run_limited_endpoint(&addr, limits) => unreachable!(),
+        _ = client => (),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("QUIC handshake slots were not released"),
+    }
+}
+
+#[tokio::test]
+async fn established_quic_limit_releases_on_server_socket_drop() {
+    let addr = common::make_endpoint_address();
+    let limits = ConnectionLimits {
+        max_quic_connections: 1,
+        max_quic_handshakes: 1,
+        max_connections: 2,
+        max_pending_per_ip: 2,
+        auth_timeout_secs: 1,
+        ..Default::default()
+    };
+    let client = async {
+        let mut first = quic_ping(&addr).await;
+        let mut rejected =
+            common::Http3Session::connect(&addr, common::MAIN_DOMAIN_NAME, None).await;
+        assert_eq!(
+            rejected.wait_for_close().await.reason,
+            b"QUIC connection limit exceeded"
+        );
+        assert_eq!(first.wait_for_close().await.error_code, 0);
+        let _held = common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, None).await;
+        quic_ping(&addr).await;
+    };
+    tokio::select! {
+        _ = run_limited_endpoint(&addr, limits) => unreachable!(),
+        _ = client => (),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("QUIC connection limit or teardown failed"),
+    }
+}
+
+#[tokio::test]
+async fn auth_deadline_rejects_new_h2_streams_but_finishes_existing_upload() {
+    let addr = common::make_endpoint_address();
+    let limits = ConnectionLimits {
+        auth_timeout_secs: 1,
+        max_pending_per_ip: 1,
+        ..Default::default()
+    };
+    let client = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let tls =
+            common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, Some(b"h2")).await;
+        let (mut sender, driver) = h2::client::handshake(tls).await.unwrap();
+        let driver = tokio::spawn(driver);
+        let upload = Request::post("https://localhost/speed/upload.html")
+            .header("content-length", "4")
+            .body(())
+            .unwrap();
+        let (response, mut body) = sender.send_request(upload, false).unwrap();
+        body.send_data(bytes::Bytes::from_static(b"ab"), false)
+            .unwrap();
+        let get = |path| {
+            Request::get(format!("https://localhost/{path}"))
+                .body(())
+                .unwrap()
+        };
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (failed, _) = sender.send_request(get("unauthenticated"), true).unwrap();
+        assert_eq!(
+            failed.await.unwrap().status(),
+            http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        );
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        for path in ["ping", "speed/1mb.bin", "unauthenticated"] {
+            let (late, _) = sender.send_request(get(path), true).unwrap();
+            assert_eq!(
+                late.await.unwrap().status(),
+                http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert!(
+            common::try_establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, None)
+                .await
+                .is_err()
+        );
+        body.send_data(bytes::Bytes::from_static(b"cd"), true)
+            .unwrap();
+        assert_eq!(response.await.unwrap().status(), http::StatusCode::OK);
+        let _ = driver.await.unwrap();
+        common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &addr, None).await;
+    };
+    tokio::select! {
+        _ = run_limited_endpoint(&addr, limits) => unreachable!(),
+        _ = client => (),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("Upload did not complete"),
+    }
+}
 
 #[tokio::test]
 async fn pending_limit_spans_tcp_tls_and_quic() {
