@@ -188,7 +188,11 @@ values you could safely use:
 - **Password** - the user's password.
 - **Add one more user?** - select `yes` if you want to add more users, or `no`
   to continue the configuration process.
-- **Path to the rules file** - path to store the filtering rules.
+- **Path to a file to store the library settings** - path to store the main
+  endpoint configuration file.
+- **Path to the rules file** - path to store the filtering rules. Relative paths
+  are resolved from the directory containing the library settings file. By
+  default, `rules.toml` is created beside `vpn.toml`.
 - **Connection filtering rules** - you can add rules that the endpoint will use
   to allow or disallow user's connections based on:
     - Client IP address
@@ -196,8 +200,6 @@ values you could safely use:
     - TLS random with mask
 
   Press `n` to allow all connections.
-- **Path to a file to store the library settings** - path to store the main
-  endpoint configuration file.
 - **Certificate selection** - choose how to obtain a TLS certificate:
     - **Issue a Let's Encrypt certificate** (requires a public domain) - the
       setup wizard has built-in ACME support and can automatically obtain a free,
