@@ -336,6 +336,13 @@ impl HttpCodec for Http3Codec {
     }
 
     async fn graceful_shutdown(&mut self) -> io::Result<()> {
+        // A flushed response can still have a FIN queued by its sink.
+        self.stream_rx.close();
+        while let Ok(message) = self.stream_rx.try_recv() {
+            if !matches!(message, StreamMessage::WaitingWritable(_)) {
+                let _ = self.on_stream_message(message);
+            }
+        }
         self.socket.graceful_shutdown()
     }
 

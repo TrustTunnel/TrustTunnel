@@ -186,6 +186,63 @@ async fn auth_deadline_rejects_new_h2_streams_but_finishes_existing_upload() {
 }
 
 #[tokio::test]
+async fn late_h3_response_survives_flow_control() {
+    use quiche::h3::{Event, NameValue};
+    common::set_up_logger();
+    let addr = common::make_endpoint_address();
+    let limits = ConnectionLimits {
+        auth_timeout_secs: 1,
+        ..Default::default()
+    };
+    let client = async {
+        let mut session =
+            common::Http3Session::connect_with_window(&addr, common::MAIN_DOMAIN_NAME, None, 8192)
+                .await;
+        let get = |path| {
+            Request::get(format!("https://localhost/{path}"))
+                .body(common::EmptyBody::new())
+                .unwrap()
+        };
+        session.send_request(get("speed/1mb.bin")).await;
+        assert_eq!(session.recv_response().await.status, http::StatusCode::OK);
+        // Keep the connection window full until after the late request arrives.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        session.send_request(get("ping")).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut received = 0;
+        let mut download_done = false;
+        let mut rejection_done = false;
+        let mut got_503 = false;
+        while !download_done || !rejection_done {
+            match session
+                .next_event()
+                .await
+                .expect("Connection closed before both FINs")
+            {
+                (0, Event::Data) => received += session.consume_available(0),
+                (0, Event::Finished) => download_done = true,
+                (4, Event::Headers { list, .. }) => {
+                    got_503 = list
+                        .iter()
+                        .any(|h| h.name() == b":status" && h.value() == b"503");
+                }
+                (4, Event::Data) => assert_eq!(session.consume_available(4), 0),
+                (4, Event::Finished) => rejection_done = true,
+                event => panic!("Unexpected event: {event:?}"),
+            }
+        }
+        assert!(got_503);
+        assert_eq!(received, 1024 * 1024);
+    };
+    tokio::select! {
+        _ = run_limited_endpoint(&addr, limits) => unreachable!(),
+        _ = client => (),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("Late HTTP/3 response stalled"),
+    }
+}
+
+#[tokio::test]
 async fn pending_limit_spans_tcp_tls_and_quic() {
     let addr = common::make_endpoint_address();
     let client = async {

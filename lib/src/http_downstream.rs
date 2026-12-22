@@ -18,7 +18,7 @@ use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::task::JoinSet;
-use tokio::time::{sleep_until, Duration, Instant};
+use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 const SERVICE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const HEALTH_CHECK_AUTHORITY: &str = "_check";
@@ -103,18 +103,14 @@ impl HttpDownstream {
             return self.codec.listen().await;
         };
 
-        // Keep polling the same codec future across the deadline. Cancelling it can
-        // discard a partially written response or leave a service waiting for data.
+        let mut rejections = JoinSet::new();
+        // Keep driving the codec while HTTP/3 waits for capacity to send headers.
         let drive = async {
             while let Some(stream) = self.codec.listen().await? {
                 if Instant::now() < deadline {
                     return Ok(Some(stream));
                 }
-                let _ = stream
-                    .split()
-                    .1
-                    .send_bad_response(StatusCode::SERVICE_UNAVAILABLE, vec![]);
-                tokio::task::yield_now().await;
+                queue_rejection(&mut rejections, stream).await;
             }
             Ok(None)
         };
@@ -132,9 +128,61 @@ impl HttpDownstream {
         };
         tokio::select! {
             biased;
-            _ = expire => Err(ErrorKind::TimedOut.into()),
-            result = drive => result,
+            _ = expire => (),
+            result = drive => return result,
         }
+
+        // A blocked peer must not extend the drain indefinitely.
+        timeout(
+            SERVICE_FLUSH_TIMEOUT,
+            finish_drain(self.codec.as_mut(), rejections),
+        )
+        .await??;
+        Err(ErrorKind::TimedOut.into())
+    }
+}
+
+async fn finish_drain(codec: &mut dyn HttpCodec, mut rejections: JoinSet<()>) -> io::Result<()> {
+    while !rejections.is_empty() {
+        tokio::select! {
+            biased;
+            _ = rejections.join_next() => (),
+            stream = codec.listen() => {
+                let Some(stream) = stream? else {
+                    return Ok(());
+                };
+                queue_rejection(&mut rejections, stream).await;
+            }
+        }
+    }
+    codec.graceful_shutdown().await
+}
+
+async fn queue_rejection(rejections: &mut JoinSet<()>, stream: Box<dyn http_codec::Stream>) {
+    while rejections.try_join_next().is_some() {}
+    // Only a flow-controlled response needs a background task.
+    let mut rejection = Box::pin(reject_late_stream(stream));
+    if futures::poll!(&mut rejection).is_pending() {
+        rejections.spawn(rejection);
+    }
+    tokio::task::yield_now().await;
+}
+
+async fn reject_late_stream(stream: Box<dyn http_codec::Stream>) {
+    let id = stream.id();
+    let response = http::Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(http::header::CONTENT_LENGTH, "0")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let result = match stream.split().1.send_response(response, true) {
+        Ok(sink) => sink.into_pipe_sink().flush().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        log_id!(debug, id, "Failed to send late stream rejection: {}", e);
     }
 }
 
@@ -562,6 +610,51 @@ fn request_hostname(request: &dyn http_codec::PendingRequest) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn drain_drives_blocked_writes_before_graceful_shutdown() {
+        struct Codec {
+            writable: Arc<tokio::sync::Notify>,
+            flushed: tokio::sync::oneshot::Receiver<()>,
+            closed: bool,
+        }
+
+        #[async_trait]
+        impl HttpCodec for Codec {
+            async fn listen(&mut self) -> io::Result<Option<Box<dyn http_codec::Stream>>> {
+                self.writable.notify_one();
+                std::future::pending().await
+            }
+
+            async fn graceful_shutdown(&mut self) -> io::Result<()> {
+                self.flushed.try_recv().expect("Response still pending");
+                self.closed = true;
+                Ok(())
+            }
+
+            fn protocol(&self) -> Protocol {
+                Protocol::Http3
+            }
+        }
+
+        let (tx, flushed) = tokio::sync::oneshot::channel();
+        let writable = Arc::new(tokio::sync::Notify::new());
+        let mut codec = Codec {
+            writable: writable.clone(),
+            flushed,
+            closed: false,
+        };
+        let mut rejections = JoinSet::new();
+        rejections.spawn(async move {
+            writable.notified().await;
+            tx.send(()).unwrap();
+        });
+        timeout(Duration::from_secs(1), finish_drain(&mut codec, rejections))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(codec.closed);
+    }
 
     #[test]
     fn tunnel_error_to_status_code_default_407() {

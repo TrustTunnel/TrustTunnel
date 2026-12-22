@@ -327,6 +327,7 @@ pub async fn run_endpoint_with_settings(settings: Settings, hosts_settings: TlsH
     endpoint.listen().await.unwrap();
 }
 
+const DEFAULT_QUIC_WINDOW: u64 = 10_000_000;
 const MAX_QUIC_UDP_PAYLOAD_SIZE: usize = 1350;
 
 pub struct Http3Session {
@@ -343,6 +344,15 @@ impl Http3Session {
         server_name: &str,
         alpn: Option<&[u8]>,
     ) -> (UdpSocket, quiche::Connection) {
+        Self::start_quic(peer, server_name, alpn, DEFAULT_QUIC_WINDOW).await
+    }
+
+    async fn start_quic(
+        peer: &SocketAddr,
+        server_name: &str,
+        alpn: Option<&[u8]>,
+        max_data: u64,
+    ) -> (UdpSocket, quiche::Connection) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
         let mut scid = [0; quiche::MAX_CONN_ID_LEN];
@@ -355,7 +365,7 @@ impl Http3Session {
         config.set_max_idle_timeout(60_000);
         config.set_max_recv_udp_payload_size(MAX_QUIC_UDP_PAYLOAD_SIZE);
         config.set_max_send_udp_payload_size(MAX_QUIC_UDP_PAYLOAD_SIZE);
-        config.set_initial_max_data(10_000_000);
+        config.set_initial_max_data(max_data);
         config.set_initial_max_stream_data_bidi_local(1_000_000);
         config.set_initial_max_stream_data_bidi_remote(1_000_000);
         config.set_initial_max_stream_data_uni(1_000_000);
@@ -413,7 +423,16 @@ impl Http3Session {
     }
 
     pub async fn connect(peer: &SocketAddr, server_name: &str, alpn: Option<&[u8]>) -> Self {
-        let (socket, mut quic_conn) = Self::begin_handshake(peer, server_name, alpn).await;
+        Self::connect_with_window(peer, server_name, alpn, DEFAULT_QUIC_WINDOW).await
+    }
+
+    pub async fn connect_with_window(
+        peer: &SocketAddr,
+        server_name: &str,
+        alpn: Option<&[u8]>,
+        max_data: u64,
+    ) -> Self {
+        let (socket, mut quic_conn) = Self::start_quic(peer, server_name, alpn, max_data).await;
         Self::flush_quic_data(&socket, &mut quic_conn);
 
         let h3_conn =
@@ -756,15 +775,12 @@ impl Http3Session {
         }
     }
 
-    async fn poll(&mut self) -> h3::Event {
+    pub async fn next_event(&mut self) -> Option<(u64, h3::Event)> {
         Self::read_out_socket(&self.socket, &mut self.quic_conn);
 
         let ret = loop {
             match self.h3_conn.poll(&mut self.quic_conn) {
-                Ok((stream_id, event)) => {
-                    assert_eq!(stream_id, self.stream_id.unwrap());
-                    break event;
-                }
+                Ok(event) => break Some(event),
                 Err(h3::Error::Done) => (),
                 Err(e) => panic!("{}", e),
             }
@@ -772,7 +788,7 @@ impl Http3Session {
             Self::flush_quic_data(&self.socket, &mut self.quic_conn);
             // Same as in `recv`: no timer left means nothing to wait for.
             let Some(wait) = self.quic_conn.timeout() else {
-                break h3::Event::Finished;
+                break None;
             };
             if tokio::time::timeout(wait, self.socket.readable())
                 .await
@@ -790,6 +806,31 @@ impl Http3Session {
         Self::flush_quic_data(&self.socket, &mut self.quic_conn);
 
         ret
+    }
+
+    pub fn consume_available(&mut self, stream_id: u64) -> usize {
+        let mut total = 0;
+        let mut buf = [0; 8192];
+        loop {
+            match self
+                .h3_conn
+                .recv_body(&mut self.quic_conn, stream_id, &mut buf)
+            {
+                Ok(0) | Err(h3::Error::Done) => break,
+                Ok(n) => total += n,
+                Err(e) => panic!("Failed to read stream {stream_id}: {e}"),
+            }
+        }
+        Self::flush_quic_data(&self.socket, &mut self.quic_conn);
+        total
+    }
+
+    async fn poll(&mut self) -> h3::Event {
+        let Some((id, event)) = self.next_event().await else {
+            return h3::Event::Finished;
+        };
+        assert_eq!(id, self.stream_id());
+        event
     }
 
     fn stream_id(&self) -> u64 {
