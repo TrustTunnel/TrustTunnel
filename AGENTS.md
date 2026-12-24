@@ -131,6 +131,10 @@ their members.
 - Always check that changes in `lib/` or `deeplink/` are synchronized with
   `trusttunnel_endpoint --setup-wizard` behavior and flags.
 
+- When changing configuration, CLI flags, or setup behavior, check
+  `CONFIGURATION.md`, `README.md`, and `DEVELOPMENT.md` for affected descriptions
+  and examples, including Docker and CI/CD instructions. Update them together.
+
 ## Changelog
 
 We maintain a changelog in CHANGELOG.md. Changes should be noted in the changelog if they are user-visible

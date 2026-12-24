@@ -120,8 +120,13 @@ Expected files under `/trusttunnel_endpoint`:
 - `vpn.toml`
 - `hosts.toml`
 - `credentials.toml`
-- Optional: `rules.toml`
+- The [rules file](CONFIGURATION.md#rules-file-rulestoml) (required if `vpn.toml` sets `rules_file`)
 - Optional: `certs/` (if certificate files are referenced from `hosts.toml`)
+
+The endpoint resolves relative `rules_file` paths from the directory containing
+`vpn.toml`. For example, with `rules_file = "rules.toml"`, mount the file at
+`/trusttunnel_endpoint/rules.toml`. The endpoint will not start if the configured
+file is missing, unreadable, or invalid. Omit `rules_file` to disable filtering.
 
 `docker-compose.yml` maps host HTTPS to a high port inside the container:
 
