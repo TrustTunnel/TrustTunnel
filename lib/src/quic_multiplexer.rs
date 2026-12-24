@@ -966,7 +966,25 @@ impl QuicSocket {
         let _ = self.flush_pending_data();
     }
 
-    pub fn graceful_shutdown(&self) -> io::Result<()> {
+    async fn drain_pending_fins(&self) -> io::Result<()> {
+        self.flush_pending_data()?;
+        let mut rx = self.conn_rx.lock().await;
+        while !self.pending_fin_streams.lock().unwrap().is_empty() {
+            // A flow-control update need not produce an HTTP/3 event.
+            match rx.recv().await {
+                Some(MultiplexerMessage::PollH3) => self.flush_pending_data()?,
+                Some(MultiplexerMessage::Close) | None => {
+                    return Err(ErrorKind::UnexpectedEof.into())
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn graceful_shutdown(&self) -> io::Result<()> {
+        if !self.pending_fin_streams.lock().unwrap().is_empty() {
+            self.drain_pending_fins().await?;
+        }
         {
             let mut quic_conn = self.quic_conn.lock().unwrap();
             let mut h3_conn = self.h3_conn.lock().unwrap();
@@ -1377,4 +1395,168 @@ fn validate_token<'a>(
         .strip_prefix(prefix)
         .and_then(|token| token.strip_prefix(socket_addr_to_vec(peer).as_slice()))
         .map(quiche::ConnectionId::from_ref)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http3_codec::Http3Codec;
+    use crate::http_codec::HttpCodec;
+    use crate::settings::{TlsHostInfo, TlsHostsSettings};
+    use quiche::test_utils::{emit_flight, process_flight, Pipe};
+
+    struct Peer {
+        udp: UdpSocket,
+        conn: quiche::Connection,
+        h3: h3::Connection,
+        server: Arc<std::sync::Mutex<QuicConnection>>,
+        tx: mpsc::Sender<MultiplexerMessage>,
+    }
+
+    impl Peer {
+        async fn receive_stream_data(&mut self) {
+            let mut buf = [0; 1500];
+            while !self.conn.stream_readable(0) {
+                let (n, from) =
+                    tokio::time::timeout(Duration::from_secs(1), self.udp.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let info = quiche::RecvInfo {
+                    from,
+                    to: self.udp.local_addr().unwrap(),
+                };
+                self.conn.recv(&mut buf[..n], info).unwrap();
+            }
+        }
+    }
+
+    async fn queue_rejection(remaining: u64) -> (Http3Codec, Peer) {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        server.writable().await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let local = server.local_addr().unwrap();
+
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        config.verify_peer(false);
+        config.grease(false);
+        config
+            .set_application_protos(h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        config.set_initial_max_data(4096);
+        config.set_initial_max_streams_uni(3);
+        config.set_initial_max_stream_data_uni(1024);
+        config.set_initial_max_streams_bidi(1);
+        config.set_initial_max_stream_data_bidi_remote(1024);
+        // The 503 HEADERS frame uses six bytes with static QPACK entries.
+        config.set_initial_max_stream_data_bidi_local(6 + remaining);
+        let pem = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/test_cert.pem");
+        config.load_cert_chain_from_pem_file(pem).unwrap();
+        config.load_priv_key_from_pem_file(pem).unwrap();
+        let mut pipe = Pipe {
+            client: quiche::connect(
+                None,
+                &quiche::ConnectionId::from_ref(b"client"),
+                peer,
+                local,
+                &mut config,
+            )
+            .unwrap(),
+            server: quiche::accept(
+                &quiche::ConnectionId::from_ref(b"server"),
+                None,
+                local,
+                peer,
+                &mut config,
+            )
+            .unwrap(),
+        };
+        pipe.handshake().unwrap();
+        let h3_config = h3::Config::new().unwrap();
+        let mut client_h3 = h3::Connection::with_transport(&mut pipe.client, &h3_config).unwrap();
+        let server_h3 = h3::Connection::with_transport(&mut pipe.server, &h3_config).unwrap();
+        let headers = [
+            h3::Header::new(b":method", b"GET"),
+            h3::Header::new(b":scheme", b"https"),
+            h3::Header::new(b":authority", b"localhost"),
+            h3::Header::new(b":path", b"/ping"),
+        ];
+        client_h3
+            .send_request(&mut pipe.client, &headers, true)
+            .unwrap();
+        pipe.advance().unwrap();
+
+        let mut hosts = TlsHostsSettings::default();
+        hosts.main_hosts.push(TlsHostInfo::default());
+        let (tx, rx) = mpsc::channel(1);
+        let socket = QuicSocket {
+            pending: None,
+            conn_rx: tokio::sync::Mutex::new(rx),
+            mux_tx: Arc::new(std::sync::Mutex::new(mpsc::channel(1).0)),
+            peer,
+            udp_socket: Arc::new(server),
+            quic_conn: Arc::new(std::sync::Mutex::new(pipe.server)),
+            h3_conn: Arc::new(std::sync::Mutex::new(server_h3)),
+            waiting_writable_streams: Default::default(),
+            pending_fin_streams: Default::default(),
+            id: log_utils::IdItem::new(SOCKET_ID_FMT, 0).into(),
+            tls_connection_meta: TlsDemux::new(&Settings::default(), &hosts)
+                .unwrap()
+                .get_quic_connection_bootstrap_meta(),
+            client_random: vec![],
+        };
+        let peer = Peer {
+            udp: client,
+            conn: pipe.client,
+            h3: client_h3,
+            server: socket.quic_conn.clone(),
+            tx,
+        };
+        let id = socket.id();
+        let mut codec = Http3Codec::new(socket, id);
+        let stream = codec.listen().await.unwrap().unwrap();
+        let response = http::Response::builder()
+            .status(503)
+            .header("content-length", "0")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        stream.split().1.send_response(response, true).unwrap();
+        assert_eq!(
+            peer.server.lock().unwrap().stream_capacity(0),
+            Ok(remaining as usize)
+        );
+        (codec, peer)
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_queued_fin_after_window_update() {
+        let (mut codec, mut peer) = queue_rejection(1).await;
+        let mut shutdown = std::pin::pin!(codec.graceful_shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+
+        peer.receive_stream_data().await;
+        assert!(matches!(
+            peer.h3.poll(&mut peer.conn),
+            Ok((0, h3::Event::Headers { .. }))
+        ));
+        let update = emit_flight(&mut peer.conn).unwrap();
+        process_flight(&mut peer.server.lock().unwrap(), update).unwrap();
+        peer.tx.send(MultiplexerMessage::PollH3).await.unwrap();
+        shutdown.await.unwrap();
+
+        peer.receive_stream_data().await;
+        let mut buf = [0; 2];
+        assert_eq!(peer.conn.stream_recv(0, &mut buf), Ok((2, true)));
+        assert_eq!(buf, [0, 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_times_out_without_fin_credit() {
+        let (mut codec, _peer) = queue_rejection(0).await;
+        let err = codec.graceful_shutdown().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
 }

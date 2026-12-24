@@ -6,6 +6,9 @@ use http::uri::Authority;
 use http::{Response, StatusCode};
 use std::io;
 use std::net::IpAddr;
+use std::time::Duration;
+
+pub(crate) const SERVICE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type RequestHeaders = http::request::Parts;
 pub(crate) type ResponseHeaders = http::response::Parts;

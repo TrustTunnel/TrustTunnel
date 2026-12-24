@@ -1,5 +1,5 @@
 use crate::downstream::Downstream;
-use crate::http_codec::HttpCodec;
+use crate::http_codec::{HttpCodec, SERVICE_FLUSH_TIMEOUT};
 use crate::net_utils::TcpDestination;
 use crate::tls_demultiplexer::Protocol;
 use crate::{
@@ -18,9 +18,8 @@ use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::task::JoinSet;
-use tokio::time::{sleep_until, timeout, Duration, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 
-const SERVICE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const HEALTH_CHECK_AUTHORITY: &str = "_check";
 const UDP_AUTHORITY: &str = "_udp2";
 const ICMP_AUTHORITY: &str = "_icmp";
@@ -132,30 +131,28 @@ impl HttpDownstream {
             result = drive => return result,
         }
 
-        // A blocked peer must not extend the drain indefinitely.
-        timeout(
-            SERVICE_FLUSH_TIMEOUT,
-            finish_drain(self.codec.as_mut(), rejections),
-        )
-        .await??;
+        finish_drain(self.codec.as_mut(), rejections).await?;
         Err(ErrorKind::TimedOut.into())
     }
 }
 
 async fn finish_drain(codec: &mut dyn HttpCodec, mut rejections: JoinSet<()>) -> io::Result<()> {
-    while !rejections.is_empty() {
-        tokio::select! {
-            biased;
-            _ = rejections.join_next() => (),
-            stream = codec.listen() => {
-                let Some(stream) = stream? else {
-                    return Ok(());
-                };
-                queue_rejection(&mut rejections, stream).await;
+    timeout(SERVICE_FLUSH_TIMEOUT, async move {
+        while !rejections.is_empty() {
+            tokio::select! {
+                biased;
+                _ = rejections.join_next() => (),
+                stream = codec.listen() => {
+                    let Some(stream) = stream? else {
+                        return Ok(());
+                    };
+                    queue_rejection(&mut rejections, stream).await;
+                }
             }
         }
-    }
-    codec.graceful_shutdown().await
+        codec.graceful_shutdown().await
+    })
+    .await?
 }
 
 async fn queue_rejection(rejections: &mut JoinSet<()>, stream: Box<dyn http_codec::Stream>) {
@@ -611,32 +608,32 @@ fn request_hostname(request: &dyn http_codec::PendingRequest) -> &str {
 mod tests {
     use super::*;
 
+    struct Codec {
+        writable: Arc<tokio::sync::Notify>,
+        flushed: tokio::sync::oneshot::Receiver<()>,
+        closed: bool,
+    }
+
+    #[async_trait]
+    impl HttpCodec for Codec {
+        async fn listen(&mut self) -> io::Result<Option<Box<dyn http_codec::Stream>>> {
+            self.writable.notify_one();
+            std::future::pending().await
+        }
+
+        async fn graceful_shutdown(&mut self) -> io::Result<()> {
+            self.flushed.try_recv().expect("Response still pending");
+            self.closed = true;
+            Ok(())
+        }
+
+        fn protocol(&self) -> Protocol {
+            Protocol::Http3
+        }
+    }
+
     #[tokio::test]
     async fn drain_drives_blocked_writes_before_graceful_shutdown() {
-        struct Codec {
-            writable: Arc<tokio::sync::Notify>,
-            flushed: tokio::sync::oneshot::Receiver<()>,
-            closed: bool,
-        }
-
-        #[async_trait]
-        impl HttpCodec for Codec {
-            async fn listen(&mut self) -> io::Result<Option<Box<dyn http_codec::Stream>>> {
-                self.writable.notify_one();
-                std::future::pending().await
-            }
-
-            async fn graceful_shutdown(&mut self) -> io::Result<()> {
-                self.flushed.try_recv().expect("Response still pending");
-                self.closed = true;
-                Ok(())
-            }
-
-            fn protocol(&self) -> Protocol {
-                Protocol::Http3
-            }
-        }
-
         let (tx, flushed) = tokio::sync::oneshot::channel();
         let writable = Arc::new(tokio::sync::Notify::new());
         let mut codec = Codec {
@@ -649,11 +646,30 @@ mod tests {
             writable.notified().await;
             tx.send(()).unwrap();
         });
-        timeout(Duration::from_secs(1), finish_drain(&mut codec, rejections))
-            .await
-            .unwrap()
-            .unwrap();
+        finish_drain(&mut codec, rejections).await.unwrap();
         assert!(codec.closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_times_out_and_cancels_blocked_rejections() {
+        let (tx, flushed) = tokio::sync::oneshot::channel();
+        let mut codec = Codec {
+            writable: Default::default(),
+            flushed,
+            closed: false,
+        };
+        let mut rejections = JoinSet::new();
+        rejections.spawn(async move {
+            std::future::pending::<()>().await;
+            tx.send(()).unwrap();
+        });
+
+        let start = Instant::now();
+        let err = finish_drain(&mut codec, rejections).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), SERVICE_FLUSH_TIMEOUT);
+        assert!(!codec.closed);
+        assert!(codec.flushed.await.is_err());
     }
 
     #[test]

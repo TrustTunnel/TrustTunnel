@@ -343,7 +343,11 @@ impl HttpCodec for Http3Codec {
                 let _ = self.on_stream_message(message);
             }
         }
-        self.socket.graceful_shutdown()
+        tokio::time::timeout(
+            http_codec::SERVICE_FLUSH_TIMEOUT,
+            self.socket.graceful_shutdown(),
+        )
+        .await?
     }
 
     fn protocol(&self) -> Protocol {

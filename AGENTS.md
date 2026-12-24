@@ -33,6 +33,7 @@ vpn-libs-endpoint/
 │   │   └── authentication/    # Authentication module
 │   └── tests/                 # Integration tests (tunnel, auth, ping, speedtest, reverse proxy)
 │       └── common/            # Shared test helpers and fixtures
+│           └── test_cert.pem  # Test-only certificate and key for TLS and QUIC
 ├── endpoint/                  # Binary crate (`trusttunnel_endpoint`) with `--setup-wizard`
 │   └── src/main.rs            # CLI entrypoint for the VPN endpoint
 ├── tools/                     # Library crate (`trusttunnel_endpoint_tools`)
@@ -239,6 +240,10 @@ protocol/deep-link format, library API) when relevant.
 
    **Rationale**: the pre-commit hook runs it automatically, but explicit
    runs catch issues earlier.
+
+6. When testing flow-controlled shutdown, hold back peer credit until
+   shutdown is pending, then verify the peer receives the final frame.
+   Use paused time to test the timeout if credit never returns.
 
 ### IV. Other
 
