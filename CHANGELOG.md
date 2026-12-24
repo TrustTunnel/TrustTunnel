@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- [Security] TCP and QUIC connection logs now redact SNI authentication credentials.
 - [Security] The setup wizard now restricts generated credentials, rules and TLS private keys to the owner on Unix. The endpoint warns about insecure secret file permissions without blocking startup or reload.
 
 - [Security] Rules file loading is now fail-closed: if `rules_file` is explicitly configured, a missing, unreadable, malformed, or invalid rules file (unsupported rule format, unknown or missing `action`, unknown fields, invalid CIDR or hex values) prevents the endpoint from starting instead of silently allowing all connections.

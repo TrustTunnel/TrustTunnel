@@ -466,7 +466,10 @@ impl Core {
             Ok(x) if x.protocol == tls_demultiplexer::Protocol::Http3 => {
                 return Err((
                     client_id,
-                    format!("Dropping connection due to unexpected protocol: {:?}", x),
+                    format!(
+                        "Dropping connection due to unexpected protocol: {:?}",
+                        x.redacted()
+                    ),
                 ))
             }
             Ok(x) => x,
@@ -495,7 +498,7 @@ impl Core {
             debug,
             client_id,
             "Connection meta: {:?}",
-            tls_connection_meta
+            tls_connection_meta.redacted()
         );
 
         log_id!(
@@ -682,7 +685,7 @@ impl Core {
             debug,
             client_id,
             "Connection meta: {:?}",
-            tls_connection_meta
+            tls_connection_meta.redacted()
         );
 
         match tls_connection_meta.channel {

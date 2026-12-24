@@ -607,7 +607,12 @@ impl QuicMultiplexer {
             .unwrap()
             .get_quic_connection_bootstrap_meta();
 
-        log_id!(debug, self.id, "Bootstrap meta: {:?}", tls_connection_meta);
+        log_id!(
+            debug,
+            self.id,
+            "Bootstrap meta: {:?}",
+            tls_connection_meta.redacted()
+        );
 
         let is_established = quic_conn.is_established() || quic_conn.is_in_early_data();
         let quic_conn = Arc::new(std::sync::Mutex::new(quic_conn));

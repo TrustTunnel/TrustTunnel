@@ -260,6 +260,8 @@ protocol/deep-link format, library API) when relevant.
    Replace generated secrets atomically and honor existing rules file locks.
    Warn about insecure permissions when loading secrets; do not change
    operator-managed permissions during startup or reload.
+   Redact authentication credentials in both `Debug` output and log messages,
+   including credentials embedded in SNI.
 
    **Rationale**: TLS private keys and user credentials are security-critical.
 

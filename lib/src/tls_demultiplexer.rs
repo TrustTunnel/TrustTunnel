@@ -76,25 +76,31 @@ impl Clone for ConnectionMeta {
     }
 }
 
+impl ConnectionMeta {
+    pub(crate) fn redacted(&self) -> impl Debug + '_ {
+        std::fmt::from_fn(|f| {
+            let creds = self
+                .sni_auth_creds
+                .as_ref()
+                .map(|_| net_utils::SCRUBBED_PLACEHOLDER);
+            let sni = if creds.is_some() {
+                &net_utils::scrub_sni(self.sni.clone())
+            } else {
+                &self.sni
+            };
+            f.debug_struct("ConnectionMeta")
+                .field("sni", sni)
+                .field("protocol", &self.protocol)
+                .field("channel", &self.channel)
+                .field("sni_auth_creds", &creds)
+                .finish()
+        })
+    }
+}
+
 impl Debug for ConnectionMeta {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let sni_temp: String;
-        let sni_ref = if self.sni_auth_creds.is_some() {
-            sni_temp = net_utils::scrub_sni(self.sni.clone());
-            &sni_temp
-        } else {
-            &self.sni
-        };
-        write!(
-            f,
-            "ConnectionMeta {{ \
-                   sni: \"{}\", \
-                   protocol: {:?}, \
-                   channel: {:?}, \
-                   sni_auth_creds: {:?} \
-               }}",
-            sni_ref, self.protocol, self.channel, self.sni_auth_creds,
-        )
+        self.redacted().fmt(f)
     }
 }
 
@@ -337,7 +343,7 @@ impl TlsDemux {
                 None,
             )
         } else {
-            return Err(format!("Unexpected SNI {}", sni));
+            return Err(format!("Unexpected SNI {}", net_utils::scrub_sni(sni)));
         };
 
         Ok(ConnectionMeta {
@@ -846,7 +852,7 @@ mod tests {
     #[test]
     fn sni_authentication() {
         const TUNNEL_HOST: &str = "endpoint";
-        const CREDENTIALS: &str = "creds";
+        const CREDENTIALS: &str = "dXNlcjpwYXNzd29yZA==";
 
         let mut settings = Settings::default();
         settings.reverse_proxy = Some(dummy_reverse_proxy_settings());
@@ -867,7 +873,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(meta.channel, Channel::Tunnel);
+        for output in [format!("{meta:?}"), format!("{:?}", meta.redacted())] {
+            assert!(!output.contains(CREDENTIALS));
+            assert!(output.contains("__stripped__.endpoint"));
+            assert!(output.contains(r#"sni_auth_creds: Some("__stripped__")"#));
+        }
         assert_eq!(meta.sni_auth_creds.as_deref(), Some(CREDENTIALS));
+
+        let plain = demux
+            .select(advertised_alpn.clone(), TUNNEL_HOST.to_string())
+            .unwrap();
+        assert!(format!("{plain:?}").contains("sni_auth_creds: None"));
+
+        let error = demux
+            .select(advertised_alpn, format!("{CREDENTIALS}.unknown"))
+            .unwrap_err();
+        assert!(!error.contains(CREDENTIALS));
+        assert!(error.contains("__stripped__.unknown"));
     }
 
     #[test]
