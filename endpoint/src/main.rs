@@ -14,7 +14,7 @@ use trusttunnel::core::Core;
 use trusttunnel::rules::RulesEngine;
 use trusttunnel::settings::Settings;
 use trusttunnel::shutdown::Shutdown;
-use trusttunnel::{log_utils, settings};
+use trusttunnel::{log_utils, settings, utils};
 
 const VERSION_STRING: &str = env!("TRUSTTUNNEL_VERSION");
 const VERSION_PARAM_NAME: &str = "v_e_r_s_i_o_n_do_not_change_this_name_it_will_break";
@@ -288,13 +288,14 @@ fn main() {
     increase_fd_limit();
 
     let settings_path = args.get_one::<String>(SETTINGS_PARAM_NAME).unwrap();
-    let settings_contents = std::fs::read_to_string(settings_path).unwrap_or_else(|e| {
-        eprintln!(
-            "Error: couldn't read settings file '{}': {}",
-            settings_path, e
-        );
-        std::process::exit(1);
-    });
+    let (settings_contents, settings_file) =
+        read_settings_file(settings_path).unwrap_or_else(|e| {
+            eprintln!(
+                "Error: couldn't read settings file '{}': {}",
+                settings_path, e
+            );
+            std::process::exit(1);
+        });
 
     let generate_prefix = args.get_flag(GENERATE_CLIENT_RANDOM_PREFIX_PARAM_NAME);
     let (settings, rules_file) = parse_settings(
@@ -309,6 +310,13 @@ fn main() {
         );
         std::process::exit(1);
     });
+
+    check_subscription_permissions(
+        &settings_file,
+        settings_path,
+        settings.get_subscription().as_ref(),
+    );
+    drop(settings_file);
 
     if settings.get_clients().is_empty() && settings.get_listen_address().ip().is_loopback() {
         warn!(
@@ -769,14 +777,17 @@ fn main() {
                     };
 
                 info!("Reloading subscription settings");
-                let subscription = std::fs::read_to_string(&settings_path).and_then(|contents| {
-                    extract_subscription(&contents).map_err(|e| {
-                        std::io::Error::other(format!(
-                            "Couldn't parse the subscription section: {}",
-                            e
-                        ))
-                    })
-                });
+                let subscription =
+                    read_settings_file(&settings_path).and_then(|(contents, file)| {
+                        let sub = extract_subscription(&contents).map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Couldn't parse the subscription section: {}",
+                                e
+                            ))
+                        })?;
+                        check_subscription_permissions(&file, &settings_path, sub.as_ref());
+                        Ok(sub)
+                    });
                 match subscription {
                     Ok(sub) => {
                         if let Err(e) =
@@ -861,12 +872,7 @@ fn append_allow_rule(rules_file: &RulesFile, client_random_prefix: &str) -> std:
     let mut existing = if rules_file.create {
         None
     } else {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&rules_file.path)?;
-        file.lock()?;
-        Some(file)
+        Some(utils::open_locked_file(&rules_file.path, true)?)
     };
     let mut content = String::new();
     if let Some(file) = &mut existing {
@@ -914,18 +920,30 @@ fn append_allow_rule(rules_file: &RulesFile, client_random_prefix: &str) -> std:
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let mut staged = builder.tempfile_in(dir)?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
         staged.write_all(updated.as_bytes())?;
         staged.as_file().sync_all()?;
         staged.persist_noclobber(&rules_file.path)?;
     }
     Ok(())
+}
+
+fn read_settings_file(path: &str) -> std::io::Result<(String, std::fs::File)> {
+    let file = std::fs::File::open(path)?;
+    Ok((std::io::read_to_string(&file)?, file))
+}
+
+fn check_subscription_permissions(
+    file: &std::fs::File,
+    path: &str,
+    subscription: Option<&trusttunnel::subscription::SubscriptionSettings>,
+) {
+    if subscription
+        .and_then(|sub| sub.client_random_auth_key.as_deref())
+        .is_some_and(|key| !key.is_empty())
+    {
+        utils::warn_if_insecure_permissions(file, path);
+    }
 }
 
 fn parse_settings(
@@ -1254,6 +1272,14 @@ mod tests {
         };
         append_allow_rule(&file, "abcd/fff0").unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                file.path.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let expected = "[[rule]]\nclient_random_prefix = \"abcd/fff0\"\naction = \"allow\"\n";
         assert_eq!(std::fs::read_to_string(&file.path).unwrap(), expected);
         let err = append_allow_rule(&file, "beef/fff0").unwrap_err();

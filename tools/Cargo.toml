@@ -20,6 +20,7 @@ log = "0.4.19"
 once_cell = "1.18.0"
 rcgen = "0.13"
 serde = "1.0.164"
+tempfile = "3"
 toml = "0.7.4"
 toml_edit = "0.19.10"
 trusttunnel = { version = "0.1", path = "../lib", features = ["rt_doc"] }

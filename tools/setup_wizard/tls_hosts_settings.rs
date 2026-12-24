@@ -1,12 +1,13 @@
 use crate::acme::{
     issue_certificate, validate_domain, validate_email, AcmeConfig, ChallengeMethod, IssuedCert,
 };
+use crate::secret_file::{existing_regular_file, write_secret_file};
 use crate::user_interaction::{ask_for_agreement, ask_for_input, checked_overwrite, select_index};
 use crate::Mode;
 use chrono::{Datelike, Duration, Local};
 use rcgen::DnType;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use trusttunnel::settings::{TlsHostInfo, TlsHostsSettings};
 use trusttunnel::utils;
@@ -46,7 +47,8 @@ pub fn build_with_runtime() -> Option<Cert> {
     // Check for non-interactive mode with ACME parameters
     if crate::get_mode() == Mode::NonInteractive {
         // Check if Let's Encrypt is requested via CLI
-        if let Some(ref cert_type) = crate::get_predefined_params().cert_type {
+        let cert_type = crate::get_predefined_params().cert_type.clone();
+        if let Some(cert_type) = cert_type {
             if cert_type == "provided" {
                 return load_provided_cert_noninteractive();
             }
@@ -267,35 +269,7 @@ fn generate_cert() -> Option<Cert> {
     let cert = params
         .self_signed(&key_pair)
         .expect("Failed to generate self-signed cert");
-    let cert_path = format!("{DEFAULT_CERTIFICATE_FOLDER}/cert.pem");
-    if !checked_overwrite(&cert_path, "Overwrite the existing certificate file?") {
-        return None;
-    }
-
-    let key_path = format!("{DEFAULT_CERTIFICATE_FOLDER}/key.pem");
-    if !checked_overwrite(&key_path, "Overwrite the existing private key file?") {
-        return None;
-    }
-
-    fs::create_dir_all(Path::new(&cert_path).parent().unwrap())
-        .expect("Couldn't create certificate directory path");
-    fs::write(&cert_path, cert.pem()).expect("Couldn't write the certificate into a file");
-    println!("The generated certificate is stored in file: {}", cert_path);
-
-    fs::create_dir_all(Path::new(&key_path).parent().unwrap())
-        .expect("Couldn't create private key directory path");
-    if key_path != cert_path {
-        fs::write(key_path.clone(), key_pair.serialize_pem())
-            .expect("Couldn't write the private key into a file");
-    } else {
-        fs::OpenOptions::new()
-            .append(true)
-            .open(key_path.clone())
-            .expect("Couldn't open a file for writing the private key")
-            .write_all(key_pair.serialize_pem().as_bytes())
-            .expect("Couldn't write the private key into a file");
-    }
-    println!("The generated private key is stored in file: {}", key_path);
+    let (cert_path, key_path) = save_certificate(&cert.pem(), &key_pair.serialize_pem())?;
 
     Some(Cert {
         common_name,
@@ -306,36 +280,60 @@ fn generate_cert() -> Option<Cert> {
     })
 }
 
-fn save_issued_cert(issued: IssuedCert, interactive: bool) -> Option<Cert> {
-    let cert_path = format!("{}/cert.pem", DEFAULT_CERTIFICATE_FOLDER);
-    let key_path = format!("{}/key.pem", DEFAULT_CERTIFICATE_FOLDER);
+fn save_certificate(cert_pem: &str, key_pem: &str) -> Option<(String, String)> {
+    let cert_path = format!("{DEFAULT_CERTIFICATE_FOLDER}/cert.pem");
+    let key_path = format!("{DEFAULT_CERTIFICATE_FOLDER}/key.pem");
+    if !checked_overwrite(&cert_path, "Overwrite the existing certificate file?")
+        || !checked_overwrite(&key_path, "Overwrite the existing private key file?")
+    {
+        return None;
+    }
 
-    if interactive {
-        if !checked_overwrite(&cert_path, "Overwrite the existing certificate file?") {
-            return None;
-        }
-        if !checked_overwrite(&key_path, "Overwrite the existing private key file?") {
-            return None;
+    write_certificate_files(Path::new(DEFAULT_CERTIFICATE_FOLDER), cert_pem, key_pem)
+        .expect("Couldn't save the certificate and private key");
+    println!("Certificate saved to: {cert_path}");
+    println!("Private key saved to: {key_path}");
+    Some((cert_path, key_path))
+}
+
+fn write_certificate_files(dir: &Path, cert_pem: &str, key_pem: &str) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(e) = builder.create(dir) {
+        if e.kind() != io::ErrorKind::AlreadyExists || !dir.symlink_metadata()?.is_dir() {
+            return Err(e);
         }
     }
 
-    fs::create_dir_all(DEFAULT_CERTIFICATE_FOLDER).expect("Couldn't create certificate directory");
-
-    fs::write(&cert_path, &issued.cert_pem).expect("Couldn't write the certificate to file");
-    println!("Certificate saved to: {}", cert_path);
-
-    fs::write(&key_path, &issued.key_pem).expect("Couldn't write the private key to file");
-    println!("Private key saved to: {}", key_path);
-
+    let cert_path = dir.join("cert.pem");
+    let existing = existing_regular_file(&cert_path)?;
+    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = fs::metadata(&key_path) {
-            let mut perms = metadata.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&key_path, perms).ok();
-        }
+        let mode = existing
+            .as_ref()
+            .map_or(0o644, |m| m.permissions().mode() & 0o644);
+        builder.permissions(fs::Permissions::from_mode(mode));
     }
+    let mut cert = builder.tempfile_in(dir)?;
+    cert.write_all(cert_pem.as_bytes())?;
+    cert.as_file().sync_all()?;
+    write_secret_file(&dir.join("key.pem"), key_pem)?;
+    if existing.is_some() {
+        cert.persist(cert_path)?;
+    } else {
+        cert.persist_noclobber(cert_path)?;
+    }
+    Ok(())
+}
+
+fn save_issued_cert(issued: IssuedCert) -> Option<Cert> {
+    let (cert_path, key_path) = save_certificate(&issued.cert_pem, &issued.key_pem)?;
 
     let expiration_date = parse_cert_expiration(&issued.cert_pem).unwrap_or_else(|| {
         Local::now()
@@ -414,7 +412,7 @@ fn generate_letsencrypt_cert() -> Option<Cert> {
     let result = runtime.block_on(issue_certificate(config));
 
     match result {
-        Ok(issued) => save_issued_cert(issued, true),
+        Ok(issued) => save_issued_cert(issued),
         Err(ref e) => {
             println!("\n❌ Failed to issue Let's Encrypt certificate: {}", e);
             println!("\nPossible solutions:");
@@ -493,7 +491,7 @@ fn generate_letsencrypt_cert_noninteractive() -> Option<Cert> {
     let result = runtime.block_on(issue_certificate(config));
 
     match result {
-        Ok(issued) => save_issued_cert(issued, false),
+        Ok(issued) => save_issued_cert(issued),
         Err(e) => {
             eprintln!("Failed to issue Let's Encrypt certificate: {}", e);
             None
@@ -559,4 +557,42 @@ fn ask_for_alternative_snis() -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn invalid_certificate_destination_does_not_replace_the_key() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::create_dir(dir.join("cert.pem")).unwrap();
+        let key = dir.join("key.pem");
+        fs::write(&key, "original").unwrap();
+        assert!(write_certificate_files(dir, "new cert", "new key").is_err());
+        assert_eq!(fs::read_to_string(key).unwrap(), "original");
+    }
+
+    #[test]
+    fn generated_keys_are_private_without_changing_existing_directory_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("certs");
+        let key = dir.join("key.pem");
+        write_certificate_files(&dir, "cert", "key").unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+        let cert = dir.join("cert.pem");
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        write_certificate_files(&dir, "renewed", "replacement").unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(key).unwrap(), "replacement");
+        assert_eq!(cert.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(cert).unwrap(), "renewed");
+    }
 }

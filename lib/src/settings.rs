@@ -754,9 +754,11 @@ impl TlsHostsSettings {
                 )
             })?;
 
-            utils::load_private_key(&h.private_key_path).map_err(|e| {
-                format!("Invalid key: path='{}', error='{}'", h.private_key_path, e)
-            })?;
+            utils::read_secret_file(&h.private_key_path)
+                .and_then(|pem| utils::parse_private_key(&pem))
+                .map_err(|e| {
+                    format!("Invalid key: path='{}', error='{}'", h.private_key_path, e)
+                })?;
 
             if !unique_hosts.insert(&h.hostname) {
                 return Err(format!("Hostname must be unique: {}", h.hostname));
@@ -1627,7 +1629,7 @@ where
 {
     let path = deserialize_file_path(deserializer)?;
 
-    let content = std::fs::read_to_string(&path).map_err(|e| {
+    let content = utils::read_secret_file(&path).map_err(|e| {
         serde::de::Error::invalid_value(
             serde::de::Unexpected::Other(&format!("Couldn't read file: path={} error={}", path, e)),
             &"A readable file",
@@ -1697,16 +1699,11 @@ where
 {
     let path = deserialize_file_path(deserializer)?;
 
-    let content = std::fs::File::open(&path)
-        .and_then(|mut file| {
-            file.lock_shared()?;
-            let mut content = String::new();
-            file.read_to_string(&mut content)?;
-            Ok(content)
-        })
-        .map_err(|e| {
-            serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e))
-        })?;
+    let read_error =
+        |e| serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e));
+    let mut file = utils::open_locked_file(Path::new(&path), false).map_err(read_error)?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(read_error)?;
 
     let rules_config = content
         .parse::<Document>()
@@ -1723,6 +1720,14 @@ where
     rules_config
         .validate()
         .map_err(|e| serde::de::Error::custom(format!("Invalid rules file '{}': {}", path, e)))?;
+
+    if rules_config
+        .rule
+        .iter()
+        .any(|rule| rule.client_random_auth_key.is_some())
+    {
+        utils::warn_if_insecure_permissions(&file, &path);
+    }
 
     Ok(Some(rules::RulesEngine::from_config(rules_config)))
 }
@@ -1957,6 +1962,42 @@ mod tests {
         let path = dir.path().join("rules.toml");
         std::fs::write(&path, content).unwrap();
         (dir, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn insecure_secret_permissions_do_not_block_loading_or_change_modes() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, rules) = write_rules_file(
+            "[[rule]]\nclient_random_auth_key = \"00112233445566778899aabbccddeeff\"\naction = \"allow\"\n",
+        );
+        let users = dir.path().join("users.toml");
+        fs::write(
+            &users,
+            "[[client]]\nusername = \"test\"\npassword = \"test\"\n",
+        )
+        .unwrap();
+        let pem = crate::utils::make_test_cert_key_file();
+        let files = [users.as_path(), rules.as_path(), pem.path()];
+        for file in files {
+            fs::set_permissions(file, Permissions::from_mode(0o666)).unwrap();
+        }
+
+        let settings: Settings = toml::from_str(&format!(
+            "listen_address = \"127.0.0.1:8443\"\ncredentials_file = '{}'\nrules_file = '{}'\n[listen_protocols]\n",
+            users.display(), rules.display()
+        )).unwrap();
+        assert_eq!(settings.clients.len(), 1);
+        assert!(settings.rules_engine.is_some());
+        TlsHostsSettings::builder()
+            .main_hosts(vec![tls_host("test.example", pem.path().to_str().unwrap())])
+            .build()
+            .unwrap();
+        for file in files {
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o666);
+        }
     }
 
     #[test]

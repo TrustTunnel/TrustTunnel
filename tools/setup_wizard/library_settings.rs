@@ -1,3 +1,4 @@
+use crate::secret_file::write_secret_file;
 use crate::user_interaction::{
     ask_for_agreement, ask_for_input, ask_for_password, checked_overwrite, select_variant,
 };
@@ -72,8 +73,11 @@ fn build_credentials() -> (String, Vec<Client>) {
     let users = build_user_list();
 
     if checked_overwrite(&path, "Overwrite the existing credentials file?") {
-        fs::write(&path, compose_credentials_content(users.iter().cloned()))
-            .expect("Couldn't write the credentials into a file");
+        write_secret_file(
+            Path::new(&path),
+            &compose_credentials_content(users.iter().cloned()),
+        )
+        .expect("Couldn't write the credentials into a file");
         println!("The user credentials are written to the file: {}", path);
     }
 
@@ -91,7 +95,7 @@ fn build_credentials() -> (String, Vec<Client>) {
 }
 
 fn read_credentials_file(path: &str) -> Option<Vec<Client>> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = trusttunnel::utils::read_secret_file(path).ok()?;
     let doc: toml_edit::Document = content.parse().ok()?;
     let tables = doc.get("client")?.as_array_of_tables()?;
     Some(
@@ -139,7 +143,8 @@ pub fn build_rules(settings_dir: &Path) -> String {
             println!("Let's create connection filtering rules");
             let rules_config = crate::rules_settings::build();
             let rules_content = generate_rules_toml_content(&rules_config);
-            fs::write(&resolved_path, rules_content).expect("Couldn't write the rules into a file");
+            write_secret_file(&resolved_path, &rules_content)
+                .expect("Couldn't write the rules into a file");
             println!(
                 "The rules configuration is written to the file: {}",
                 resolved_path.display()

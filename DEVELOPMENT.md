@@ -128,6 +128,13 @@ The endpoint resolves relative `rules_file` paths from the directory containing
 `/trusttunnel_endpoint/rules.toml`. The endpoint will not start if the configured
 file is missing, unreadable, or invalid. Omit `rules_file` to disable filtering.
 
+Mount secrets only into the endpoint container and ensure its runtime UID can
+read them. For CI-generated files, use a private directory and `umask 077`
+before creating new files. Check [file permissions](CONFIGURATION.md#file-permissions)
+on existing credentials, TLS keys and files containing authentication keys:
+a new umask does not change existing files. Use read-only mounts when the
+endpoint does not need to update the files.
+
 `docker-compose.yml` maps host HTTPS to a high port inside the container:
 
 - Host `443/tcp` -> Container `8443/tcp`

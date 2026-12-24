@@ -37,6 +37,7 @@ vpn-libs-endpoint/
 │   └── src/main.rs            # CLI entrypoint for the VPN endpoint
 ├── tools/                     # Library crate (`trusttunnel_endpoint_tools`)
 │   └── setup_wizard/          # Setup wizard library with ACME support
+│       └── secret_file.rs     # Private file creation and replacement
 ├── deeplink/                  # Library crate (`trusttunnel-deeplink`)
 │   └── src/                   # Deep-link URI encoding/decoding for client configs
 ├── macros/                    # Proc-macro crate (derive helpers)
@@ -254,7 +255,11 @@ protocol/deep-link format, library API) when relevant.
    **Rationale**: prevents accidental credential exposure.
 
 2. Generated certificates and configs SHOULD stay local or be encrypted before
-   transmission.
+   transmission. Create secret files with owner-only permissions from the
+   first write.
+   Replace generated secrets atomically and honor existing rules file locks.
+   Warn about insecure permissions when loading secrets; do not change
+   operator-managed permissions during startup or reload.
 
    **Rationale**: TLS private keys and user credentials are security-critical.
 

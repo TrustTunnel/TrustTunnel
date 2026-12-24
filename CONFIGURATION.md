@@ -7,6 +7,7 @@ This document describes all available configuration settings and configuration f
 - [Overview](#overview)
 - [Command Line Arguments](#command-line-arguments)
 - [Configuration Files](#configuration-files)
+    - [File Permissions](#file-permissions)
     - [Main Settings File (vpn.toml)](#main-settings-file-vpntoml)
     - [TLS Hosts Settings File (hosts.toml)](#tls-hosts-settings-file-hoststoml)
     - [Credentials File (credentials.toml)](#credentials-file-credentialstoml)
@@ -115,6 +116,38 @@ empty `tls_profile`, the deep-link omits the profile, and clients use `chrome`.
 ---
 
 ## Configuration Files
+
+### File Permissions
+
+On Unix, the setup wizard writes credentials, rules and generated TLS private
+keys (both self-signed and Let's Encrypt) with mode `0600`. It creates a new
+`certs/` directory with mode `0700`. It does not change existing directory
+permissions or modify externally provided keys. Run the wizard as the intended
+file owner in a trusted directory. Replacing a generated secret requires write
+access to its parent directory; the wizard refuses to replace symlinks or
+change the owner.
+
+When loading credentials or TLS private keys, the endpoint warns on stderr
+if the group or other users have read or write access. It also checks
+`rules.toml` and the `[subscription]` section of `vpn.toml` when they contain
+`client_random_auth_key`. These warnings do not prevent startup, client export
+or TLS and subscription reload on `SIGHUP`. The endpoint does not change
+permissions when loading files.
+
+For an existing installation, first check that the service account owns the
+files or can still read them after the change. For the default wizard paths:
+
+```sh
+chmod 600 credentials.toml rules.toml certs/key.pem
+chmod 700 certs
+# If [subscription] contains client_random_auth_key:
+chmod 600 vpn.toml
+```
+
+Adapt these paths and permissions for external certificate managers or
+deliberate group access. If untrusted users may have read the files, rotate
+the affected credentials, authentication keys and TLS key pair. Redistribute
+client configurations that contain old credentials, keys or pinned certificates.
 
 ### Main Settings File (vpn.toml)
 
@@ -290,7 +323,8 @@ The endpoint CLI resolves relative `rules_file` paths from the directory contain
 The setup wizard places the default `rules.toml` beside `vpn.toml` and writes a
 relative reference. Prefix generation uses an exclusive file lock to update
 existing rules files in place. Creating a new rules file requires write access
-to its parent directory.
+to its parent directory. On Unix, new rules files use mode `0600`; prefix
+generation preserves the permissions of existing files.
 If `rules_file` is not set, filtering is disabled and all connections are allowed.
 An empty or comments-only rules file is valid and allows all connections by
 default.

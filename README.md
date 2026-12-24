@@ -216,6 +216,11 @@ values you could safely use:
 
 At this point all required configuration files are created and saved on disk.
 
+On Unix, the wizard creates credentials, rules and TLS private keys with
+owner-only access. Make sure the endpoint service can read them. If you are
+upgrading, [check existing file permissions](CONFIGURATION.md#file-permissions):
+the endpoint warns about insecure permissions but does not change them.
+
 [certbot]: https://eff-certbot.readthedocs.io/en/stable/
 
 #### Let's Encrypt certificate lifecycle

@@ -10,6 +10,7 @@ mod acme_http_server;
 mod composer;
 mod library_settings;
 mod rules_settings;
+mod secret_file;
 mod template_settings;
 mod tls_hosts_settings;
 mod user_interaction;

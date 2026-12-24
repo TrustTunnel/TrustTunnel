@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- [Security] The setup wizard now restricts generated credentials, rules and TLS private keys to the owner on Unix. The endpoint warns about insecure secret file permissions without blocking startup or reload.
+
 - [Security] Rules file loading is now fail-closed: if `rules_file` is explicitly configured, a missing, unreadable, malformed, or invalid rules file (unsupported rule format, unknown or missing `action`, unknown fields, invalid CIDR or hex values) prevents the endpoint from starting instead of silently allowing all connections.
   The endpoint CLI resolves relative `rules_file` paths from the directory containing `vpn.toml`; the setup wizard creates the default rules file there. Rules file reads and updates are synchronized using file locks.
 - [Security] `h2` updated to 0.4.20, which includes the fix for [RUSTSEC-2026-0258](https://rustsec.org/advisories/RUSTSEC-2026-0258) (unbounded empty DATA frames, denial of service). `h2` 0.3 does not receive this fix.
