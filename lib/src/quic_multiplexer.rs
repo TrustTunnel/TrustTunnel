@@ -26,6 +26,9 @@ const SOCKET_ID_FMT: &str = "QSOCK={}";
 
 const QUIC_CONNECTION_CLOSE_CODE: u64 = 0x42;
 
+/// quiche serves non-incremental streams of equal urgency strictly by stream ID.
+const RESPONSE_PRIORITY: h3::Priority = h3::Priority::new(3, true);
+
 type QuicConnection = quiche::Connection;
 
 pub(crate) struct QuicMultiplexer {
@@ -54,6 +57,8 @@ pub(crate) struct QuicSocket {
     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
     h3_conn: Arc<std::sync::Mutex<h3::Connection>>,
     waiting_writable_streams: std::sync::Mutex<HashSet<u64>>,
+    /// Chooses the first stream to wake so one stream does not take all send capacity.
+    writable_turn: AtomicU64,
     /// Streams whose graceful FIN is waiting for send capacity.
     ///
     /// Works around <https://github.com/cloudflare/quiche/issues/2800>.
@@ -564,6 +569,7 @@ impl QuicMultiplexer {
             quic_conn,
             h3_conn,
             waiting_writable_streams: Default::default(),
+            writable_turn: Default::default(),
             pending_fin_streams: Default::default(),
             id: self.id.extended(log_utils::IdItem::new(
                 SOCKET_ID_FMT,
@@ -800,10 +806,11 @@ impl QuicSocket {
         self.h3_conn
             .lock()
             .unwrap()
-            .send_response(
+            .send_response_with_priority(
                 &mut self.quic_conn.lock().unwrap(),
                 stream_id,
                 response.as_slice(),
+                &RESPONSE_PRIORITY,
                 fin,
             )
             .map_err(|e| {
@@ -943,7 +950,7 @@ impl QuicSocket {
                             let mut quic_conn = self.quic_conn.lock().unwrap();
                             let mut waiting_streams = self.waiting_writable_streams.lock().unwrap();
                             // Avoid emitting Writable events for streams with negligible capacity.
-                            let writable_streams: Vec<_> = waiting_streams
+                            let mut writable_streams: Vec<_> = waiting_streams
                                 .iter()
                                 .filter(|id| {
                                     quic_conn.stream_capacity(**id).map_or(true, |x| {
@@ -953,6 +960,12 @@ impl QuicSocket {
                                 .copied()
                                 .collect();
                             waiting_streams.retain(|id| !writable_streams.contains(id));
+                            if !writable_streams.is_empty() {
+                                writable_streams.sort_unstable();
+                                let turn = self.writable_turn.fetch_add(1, Ordering::Relaxed);
+                                let first = turn as usize % writable_streams.len();
+                                writable_streams.rotate_left(first);
+                            }
                             writable_streams
                         };
 
@@ -1332,4 +1345,15 @@ fn validate_token<'a>(
         .strip_prefix(prefix)
         .and_then(|token| token.strip_prefix(socket_addr_to_vec(peer).as_slice()))
         .map(quiche::ConnectionId::from_ref)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RESPONSE_PRIORITY;
+
+    #[test]
+    fn response_priority_is_incremental() {
+        assert_eq!(RESPONSE_PRIORITY, quiche::h3::Priority::new(3, true));
+        assert_ne!(RESPONSE_PRIORITY, quiche::h3::Priority::default());
+    }
 }

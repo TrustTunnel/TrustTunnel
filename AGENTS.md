@@ -31,7 +31,7 @@ vpn-libs-endpoint/
 ├── lib/                       # Core library crate (`trusttunnel`)
 │   ├── src/                   # Protocol logic, codecs, forwarders, settings
 │   │   └── authentication/    # Authentication module
-│   └── tests/                 # Integration tests (tunnel, auth, ping, speedtest, reverse proxy)
+│   └── tests/                 # Integration tests (tunnel, auth, ping, speedtest, reverse proxy, HTTP/3 fairness)
 │       └── common/            # Shared test helpers and fixtures
 ├── endpoint/                  # Binary crate (`trusttunnel_endpoint`) with `--setup-wizard`
 │   └── src/main.rs            # CLI entrypoint for the VPN endpoint
